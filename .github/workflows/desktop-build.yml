@@ -48,6 +48,8 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           node --check web/app.js
+          node --check web/mirrors.js
+          node --check web/network.js
       - name: Add both Mac architectures
         if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin

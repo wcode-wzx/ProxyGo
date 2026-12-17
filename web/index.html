@@ -6,6 +6,7 @@
     <meta name="theme-color" content="#101828" />
     <title>ProxyGo · SSH 代理桥</title>
     <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="mirrors.css" />
   </head>
   <body>
     <div class="app" id="app">
@@ -20,7 +21,7 @@
         <button id="import-hosts" class="import-host"><span>⇩</span>从 SSH Config 导入</button>
         <div class="sidebar-footer">
           <button id="open-startup" class="startup-button" type="button"><span aria-hidden="true">⚙</span> 启动与后台</button>
-          <span><span class="version-dot"></span> ProxyGo 0.1.0</span><span>作者：wcode-wzx</span><a href="https://github.com/wcode-wzx/ProxyGo" target="_blank" rel="noreferrer">GitHub · wcode-wzx/ProxyGo</a></div>
+          <span><span class="version-dot"></span> ProxyGo 0.2.0</span><span>作者：wcode-wzx</span><a href="https://github.com/wcode-wzx/ProxyGo" target="_blank" rel="noreferrer">GitHub · wcode-wzx/ProxyGo</a></div>
       </aside>
 
       <main class="main-content">
@@ -31,6 +32,7 @@
               <button class="dashboard-tab" data-tab="connections" aria-controls="connections-panel">连接</button>
               <button class="dashboard-tab" data-tab="operations" aria-controls="selected-actions" disabled>操作</button>
               <button class="dashboard-tab" data-tab="basic" aria-controls="tab-basic">配置</button>
+              <button class="dashboard-tab" data-tab="mirrors" aria-controls="tab-mirrors" disabled>镜像源</button>
               <button class="dashboard-tab" data-tab="docker" aria-controls="tab-docker">Docker</button>
           </nav>
           <div class="topbar-actions"><span id="last-refresh" class="last-refresh">状态同步中</span><button id="home-button" class="ghost-button">工作台</button><button id="top-new" class="ghost-button">＋ 新主机</button></div>
@@ -59,6 +61,10 @@
                 <div class="form-card compact-card"><div class="card-heading"><div class="card-icon green">↻</div><div><h2>连接策略</h2><p>设置应用启动和网络中断时的行为</p></div></div>
                   <label class="switch-row"><span><b>启动时自动连接</b><small>每次启动 ProxyGo 时开启这台主机的隧道，不修改远程 Shell</small></span><input id="auto-connect" class="switch" type="checkbox" /><i></i></label>
                   <label class="switch-row"><span><b>自动重连</b><small>断线后按 1 / 2 / 4 / 8 秒逐步重试，最长间隔 60 秒</small></span><input id="auto-reconnect" class="switch" type="checkbox" checked /><i></i></label></div>
+                <div id="new-template-card" class="form-card" hidden>
+                  <label>初始化环境 <span class="optional">可选</span><select id="new-template"></select></label>
+                  <p class="field-help">选择模板后，保存主机时会通过 SSH 预检软件源。确认变更前不会写入远程配置。</p>
+                </div>
                 <details class="form-card advanced-options">
                   <summary>SSH 高级选项 <span>SSH config / ProxyJump</span></summary>
                   <div class="form-grid advanced-grid">
@@ -73,6 +79,20 @@
 
               <div class="form-footer"><span class="required-hint"><i></i> 修改配置后需要保存</span><div class="button-row"><button id="test-ssh" type="button" class="secondary-button">测试 SSH</button><button id="test-proxy" type="button" class="secondary-button">测试代理</button><button id="save-host" type="submit" class="primary-button">保存主机 <span>→</span></button></div></div>
             </form>
+
+            <section id="tab-mirrors" class="tab-panel" data-panel="mirrors" hidden>
+              <div class="mirror-heading">
+                <div><h2>镜像源管理</h2><p id="mirror-system">通过 SSH 检测远程 Linux 环境</p></div>
+                <button id="mirror-scan" class="secondary-button small">扫描配置</button>
+              </div>
+              <div id="mirror-views" role="group" aria-label="镜像源工作区">
+                <button data-view="sources" aria-pressed="true">源配置</button>
+                <button data-view="health" aria-pressed="false">网络体检</button>
+                <button data-view="templates" aria-pressed="false">环境模板</button>
+              </div>
+              <div id="mirror-status" role="status" hidden></div>
+              <div id="mirror-body"></div>
+            </section>
 
             <section id="selected-actions" class="operations tab-panel" data-panel="operations" hidden><div class="operations-heading"><div><div class="eyebrow">OPERATIONS</div><h2>隧道与 Shell</h2></div><span id="shell-status" class="operation-state"></span></div><p id="dirty" class="dirty-notice" hidden>当前表单有未保存修改。请保存后再执行操作。</p><div class="operation-grid"><div class="operation-card tunnel-card"><div class="operation-card-top"><div class="operation-symbol blue-bg">⇄</div><div><h3>SSH 反向隧道</h3><p>把远程端口连接到本地代理</p></div></div><div class="operation-buttons"><button id="start" class="primary-button small">开启隧道</button><button id="stop" class="secondary-button small">停止</button></div><div class="port-report" id="tunnel-port-report" role="status" hidden>
                 <span></span><button class="port-link" type="button" hidden></button>
@@ -90,7 +110,7 @@
                 <div>开启 <code>proxygo</code> / <code>pg</code>　关闭 <code>unproxygo</code> / <code>upg</code></div>
                 <button type="button" id="copy-activate" class="text-copy" title="source ~/.bashrc &amp;&amp; pg" hidden>复制激活命令</button>
               </div>
-            </div></div><div class="proxy-results-card"><div class="operations-heading"><div><div class="eyebrow">PROXY CHECK</div><h2>代理延迟测试</h2></div><button id="test-all-proxy" type="button" class="secondary-button small">测试全部</button></div><div id="proxy-test-results" class="proxy-test-results"></div></div></section>
+            </div></div><div class="proxy-results-card"><div class="operations-heading"><div><div class="eyebrow">PROXY CHECK</div><h2>代理延迟测试</h2></div><div class="mirror-actions"><button id="open-health" type="button" class="secondary-button small">网络体检</button><button id="test-all-proxy" type="button" class="secondary-button small">测试全部</button></div></div><div id="proxy-test-results" class="proxy-test-results"></div></div></section>
            </section>
            <section id="connections-panel" class="connections-panel" data-panel="connections" hidden>
              <div class="connections-heading"><div><div class="eyebrow">SSH TUNNELS</div><h1>连接</h1><p>查看 SSH 隧道和远程代理监听状态</p></div><button id="stop-all-connections" type="button" class="secondary-button small">停止全部</button></div>
@@ -138,6 +158,20 @@
         <div class="modal-footer"><span id="import-count" class="field-help">尚未扫描主机</span><div class="button-row"><button id="cancel-import" type="button" class="secondary-button">取消</button><button id="confirm-import" type="button" class="primary-button" disabled>导入选中主机 <span>→</span></button></div></div>
       </div>
     </section>
+    <dialog id="mirror-dialog" class="modal-card" aria-labelledby="mirror-dialog-title">
+      <form method="dialog">
+        <h2 id="mirror-dialog-title"></h2>
+        <p id="mirror-dialog-note"></p>
+        <div id="mirror-dialog-fields"></div>
+        <div class="mirror-row">
+          <button class="secondary-button small" value="cancel" formnovalidate>取消</button>
+          <button id="mirror-manual" type="button" class="secondary-button small" hidden>复制管理员命令</button>
+          <button id="mirror-confirm" class="primary-button small" value="confirm">确认应用</button>
+        </div>
+      </form>
+    </dialog>
+    <script src="network.js"></script>
+    <script src="mirrors.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

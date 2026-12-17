@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod desktop;
+mod mirrors;
 mod ports;
 mod relay;
 mod tunnel;
@@ -222,7 +223,7 @@ impl AppState {
             .and_then(|c| c.owner_id)
             .is_some_and(|owner| owner != id)
         {
-            return Err("Shell 配置冲突：本地恢复记录属于其他设备。请在原设备上移除配置。".into());
+            return Err("配置归属冲突：本地恢复记录属于其他设备。请在原设备上移除配置。".into());
         }
         Ok(id)
     }
@@ -955,7 +956,7 @@ fn target(host: &HostConfig) -> String {
     )
 }
 
-fn remote_config_changed(old: &HostConfig, new: &HostConfig) -> bool {
+fn ssh_target_changed(old: &HostConfig, new: &HostConfig) -> bool {
     old.host != new.host
         || old.port != new.port
         || old.username != new.username
@@ -963,6 +964,10 @@ fn remote_config_changed(old: &HostConfig, new: &HostConfig) -> bool {
         || old.ssh_config != new.ssh_config
         || old.ssh_alias != new.ssh_alias
         || old.proxy_jump != new.proxy_jump
+}
+
+fn remote_config_changed(old: &HostConfig, new: &HostConfig) -> bool {
+    ssh_target_changed(old, new)
         || old.local_proxy.kind != new.local_proxy.kind
         || old.remote_port != new.remote_port
 }
@@ -1463,7 +1468,7 @@ fn check_shell_idle(state: &AppState, id: &str) -> Result<(), String> {
         .map_err(|_| "Shell 操作锁已损坏")?
         .contains(id)
     {
-        return Err("正在处理该主机的 Shell 配置，请稍后重试".into());
+        return Err("正在处理该主机的远程配置，请稍后重试".into());
     }
     Ok(())
 }
@@ -1476,7 +1481,13 @@ fn check_host_update(
 ) -> Result<(), String> {
     check_shell_idle(state, &old.id)?;
     let remote_changed = remote_config_changed(old, new);
-    if remote_changed && !old.applied_changes.is_empty() {
+    let ssh_changed = ssh_target_changed(old, new);
+    if remote_changed
+        && old
+            .applied_changes
+            .iter()
+            .any(|c| ssh_changed || c.target == "shell")
+    {
         return Err(format!(
             "请先在原主机「{}」上移除并恢复已应用的远程配置",
             old.name
@@ -1547,7 +1558,7 @@ fn delete_host_config(id: &str, state: &AppState) -> Result<(), String> {
         .position(|host| host.id == id)
         .ok_or("主机不存在")?;
     if !next.hosts[index].applied_changes.is_empty() {
-        return Err("该主机仍有已应用的远程配置，请先移除代理配置".into());
+        return Err("该主机仍有已应用的远程配置，请先恢复 Shell 或镜像源配置".into());
     }
     next.hosts.remove(index);
     let mut tunnels = state.tunnels.lock().map_err(|_| "隧道锁已损坏")?;
@@ -1708,12 +1719,16 @@ impl<'a> ShellOperation<'a> {
             .map_err(|_| "Shell 操作锁已损坏")?
             .insert(id.to_owned())
         {
-            return Err("该主机正在执行 Shell 操作，请稍后再试".into());
+            return Err("该主机正在执行远程配置操作，请稍后再试".into());
         }
         Ok(Self { state, id })
     }
 
     fn record(&self, change: Option<AppliedChange>) -> Result<(), String> {
+        self.record_target("shell", change)
+    }
+
+    fn record_target(&self, target: &str, change: Option<AppliedChange>) -> Result<(), String> {
         let mut saved = self.state.lock_config()?;
         let mut next = saved.clone();
         let host = next
@@ -1721,7 +1736,7 @@ impl<'a> ShellOperation<'a> {
             .iter_mut()
             .find(|host| host.id == self.id)
             .ok_or("主机不存在")?;
-        host.applied_changes.retain(|item| item.target != "shell");
+        host.applied_changes.retain(|item| item.target != target);
         host.applied_changes.extend(change);
         self.state.commit_config(&mut saved, next)
     }
@@ -1895,6 +1910,7 @@ fn main() {
             desktop::startup_settings,
             desktop::set_autostart,
             ports::check_remote_port,
+            mirrors::mirror_operation,
             list_hosts,
             scan_ssh_config,
             detect_proxies,
@@ -1929,7 +1945,7 @@ mod tests {
     use super::*;
     use std::process::Stdio;
 
-    fn host() -> HostConfig {
+    pub(super) fn host() -> HostConfig {
         HostConfig {
             id: "dev-1".into(),
             name: "开发机".into(),

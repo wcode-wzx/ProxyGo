@@ -1,0 +1,98 @@
+#tab-mirrors { font-size: 13px; padding-bottom: 30px; }
+.mirror-heading, .mirror-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.mirror-heading { margin: 0 0 15px; }
+#mirror-status { position: sticky; top: 8px; z-index: 1; }
+.mirror-heading h2, #mirror-dialog h2 { margin: 0; font-size: 17px; }
+.mirror-heading p, .mirror-note, #mirror-dialog p { margin: 5px 0 0; color: #92a6c4; font-size: 12px; line-height: 1.6; }
+#mirror-status, .mirror-warning { margin-bottom: 13px; padding: 10px 13px; border: 1px solid #355781; border-radius: 8px; background: #152844; color: #a7caff; overflow-wrap: anywhere; }
+#mirror-status.error, .mirror-warning { border-color: #634a30; background: #2e241c; color: #f1bf81; }
+.mirror-summary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
+.mirror-summary button, .mirror-section { border: 1px solid var(--line); border-radius: 12px; padding: 17px; background: var(--panel); color: var(--text); text-align: left; min-width: 0; }
+.mirror-summary button:hover { border-color: #48648b; }
+.mirror-summary button[aria-pressed=true] { border-color: #4987e7; background: #152a48; box-shadow: inset 0 0 0 1px #3463a0; }
+.mirror-summary strong { font-size: 16px; }
+.mirror-truncate { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #a9bcd6; margin-top: 7px; font-size: 12px; }
+.mirror-pill { color: #9ab9e4; font-size: 11px; font-weight: 550; }
+.mirror-pill.good { color: var(--green); }
+.mirror-pill.warn { color: var(--orange); }
+.mirror-section { margin-bottom: 12px; overflow-wrap: anywhere; }
+.mirror-section h3, .mirror-empty h3 { margin: 0; font-size: 14px; }
+.mirror-section summary { cursor: pointer; color: #a7bddd; font-size: 12px; }
+.mirror-section details { margin: 11px 0 0; }
+.mirror-line { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 12px; padding: 7px 0; border-top: 1px solid #253852; color: #b5c8e2; font-size: 12px; }
+.mirror-warning { margin: 12px 0 0; font-size: 12px; }
+.mirror-empty { padding: 40px 20px; text-align: center; border: 1px dashed #345075; border-radius: 12px; background: #101d31; }
+.mirror-empty strong { display: block; font: 600 12px ui-monospace,monospace; color: #83b7ff; margin-bottom: 10px; }
+.mirror-candidates { margin-top: 10px; }
+.mirror-candidate { display: grid; align-items: center; grid-template-columns: 18px minmax(0, 1fr) minmax(86px, 21%) auto; gap: 9px; border-top: 1px solid var(--line); padding: 10px 0; }
+.mirror-candidate label { display: block; color: #e0eafb; cursor: pointer; min-width: 0; font-size: 13px; }
+.mirror-candidate input { width: 14px; height: 14px; accent-color: #609ffd; }
+.mirror-candidate .mirror-truncate { margin-top: 3px; font-size: 11px; }
+.mirror-candidate .mirror-pill { line-height: 1.6; }
+.mirror-link { padding: 4px 5px; color: #93bcfa; background: transparent; font-size: 12px; }
+.mirror-link:hover:enabled { color: white; background: #213955; border-radius: 5px; }
+.mirror-link.star { font-size: 16px; }
+.mirror-link.star[aria-pressed=true] { color: var(--orange); }
+.mirror-section select { width: auto; height: 32px; padding: 4px 8px; font-size: 12px; }
+.mirror-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.mirror-footer { padding-top: 14px; border-top: 1px solid var(--line); }
+#mirror-dialog { max-width: min(580px, 90vw); color: var(--text); }
+#mirror-dialog::backdrop { background: #030a16bc; }
+#mirror-dialog .mirror-row { justify-content: end; }
+#mirror-dialog-fields { overflow-wrap: anywhere; font-size: 13px; max-height: 46vh; overflow: auto; margin: 18px 0; }
+#mirror-dialog-fields p { color: #cedef7; padding: 8px 0; border-top: 1px solid var(--line); }
+#mirror-dialog-fields input { margin-bottom: 12px; }
+@media (max-width: 1190px) { .last-refresh { display: none; } }
+@media (max-width: 1120px) { .breadcrumbs > span { display: none; } }
+@media (max-width: 1000px) {
+  .topbar { grid-template-columns: minmax(0,1fr) auto; }
+  .breadcrumbs { display: none; }
+  .dashboard-tabs { justify-self: start; }
+  .mirror-section { padding: 14px; }
+}
+
+/* Mirror settings, network checks and reusable host templates share one workspace. */
+#mirror-views { display: flex; gap: 20px; border-bottom: 1px solid var(--line); margin-bottom: 16px; }
+#mirror-views button { color: #91a5c4; background: transparent; border-bottom: 2px solid transparent; font-weight: 550; padding: 5px 2px 10px; }
+#mirror-views button[aria-pressed="true"] { color: #98c1ff; border-color: #639ffd; }
+#mirror-views button:hover { color: #e4efff; }
+.net-checks, .net-policies { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; margin-top: 20px; }
+.net-checks > div { padding: 15px; border-radius: 9px; background: #0c1729; border: 1px solid #233550; }
+.net-checks b { display: block; font: 600 12px ui-monospace, monospace; color: #73aaff; margin-bottom: 10px; }
+.net-checks strong, .net-hosts strong { color: #e3edff; font-size: 13px; }
+.net-checks p, .net-grid small, .net-policies small, .net-hosts small, .net-preview small { display: block; color: #8da5c6; font-size: 11px; margin: 5px 0 0; line-height: 1.6; }
+.net-grid { display: grid; grid-template-columns: minmax(0,1.1fr) minmax(0,1fr) minmax(0,1.12fr) minmax(0,1fr) minmax(0,1.15fr) 42px; gap: 9px; align-items: center; padding: 10px 2px; border-bottom: 1px solid #23334c; font-size: 12px; }
+.net-grid strong { font-weight: 550; }
+.net-head { margin-top: 10px; color: #839ec1; font-weight: 500; font-size: 11px; }
+.net-grid .mirror-link { text-align: left; padding: 0; }
+.net-grid .net-retest { min-height: 28px; text-align: center; border-radius: 6px; background: #192c46; }
+.net-head span:last-child { text-align: center; }
+.net-route code { color: #aecffe; font-size: 12px; }
+.net-grid .net-retry { margin-top: 2px; }
+.net-time { color: #67daba; font-variant-numeric: tabular-nums; }
+.net-muted { color: #8299bb; }
+.net-advice { color: #accfff; }
+.net-bad, #mirror-dialog-fields .net-bad { color: #efb875; }
+.net-conflict, .net-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 12px; color: #d4b78b; font-size: 12px; }
+.net-foot { justify-content: flex-end; padding-top: 6px; }
+.net-conflict .mirror-link { flex-shrink: 0; }
+#tab-mirrors #template-list { width: 100%; margin: 15px 0 0; height: 38px; border-color: #37567b; background: #10233e; }
+.net-policies { grid-template-columns: repeat(2, minmax(0,1fr)); margin: 15px 0 10px; }
+.net-policy label { color: #c8daf5; font-size: 12px; }
+.net-policy select { width: 100%; margin-top: 6px; }
+.net-hosts { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; margin: 12px 0; max-height: 235px; overflow: auto; }
+.net-hosts label, .net-preview label { display: flex; align-items: center; gap: 10px; margin: 0; padding: 11px; color: #cde0fb; border: 1px solid #283b59; background: #0d1728; border-radius: 8px; cursor: pointer; min-width: 0; }
+.net-hosts label:has(:checked), .net-preview label:has(:checked) { background: #142945; border-color: #3b6bac; }
+.net-hosts span:first-of-type { flex: 1; min-width: 0; }
+.net-hosts small { margin-top: 1px; }
+.net-hosts input[type=checkbox], #mirror-dialog-fields .net-preview input[type=checkbox] { flex: 0 0 15px; width: 15px; height: 15px; margin: 0; accent-color: var(--blue); }
+.net-report .mirror-line { margin-top: 9px; }
+.net-preview { margin-bottom: 14px; }
+#mirror-dialog-fields .net-preview p { font-size: 12px; border: 0; padding: 2px 0; margin-left: 8px; }
+@media (max-width: 1040px) {
+  .net-checks { grid-template-columns: 1fr; gap: 8px; }
+  .net-checks > div { padding: 12px; }
+  .net-checks b { display: inline; margin-right: 10px; }
+  .net-grid { font-size: 11px; gap: 6px; }
+  .net-grid .mirror-link { font-size: 11px; }
+}

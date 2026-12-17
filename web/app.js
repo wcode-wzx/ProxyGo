@@ -156,15 +156,20 @@ function setTab(name) {
   tabs.forEach(tab => {
     if (tab.dataset.tab === name) tab.setAttribute('aria-current', 'page');
     else tab.removeAttribute('aria-current');
-    if (tab.dataset.tab === 'operations') tab.disabled = !selectedId;
+    if (['operations', 'mirrors'].includes(tab.dataset.tab)) tab.disabled = !selectedId;
   });
   document.querySelectorAll('[data-panel]').forEach((panel) => { panel.hidden = panel.dataset.panel !== name; });
   const tabLabel = document.querySelector(`#dashboard [data-tab="${name}"]`)?.textContent || name;
   $('breadcrumb').textContent = overview ? '工作台' : name === 'connections' ? tabLabel : `${$('editor-title').textContent} · ${tabLabel}`;
+  $('host-form').hidden = name === 'mirrors';
+  if (name === 'mirrors') mirrors.open(hosts.find(entry => entry.host.id === selectedId));
   $('workspace').scrollTop = 0;
 }
 function emptyForm(tab = 'basic') {
   formDirty = false;
+  $('new-template-card').hidden = false;
+  $('new-template').replaceChildren(new Option('仅保存主机', ''),
+    ...mirrors.templates().map(t => new Option(t.name, t.name)));
   $('docker-config').value = '';
   $('test-ssh').disabled = $('test-proxy').disabled = true;
   selectedId = null; $('host-form').reset(); $('id').value = `host-${Date.now()}`; $('port').value = 22; $('remote-port').value = 18080; $('auto-reconnect').checked = true; $('proxy-host').value = '127.0.0.1'; $('proxy-port').value = 7890;
@@ -177,6 +182,7 @@ function emptyForm(tab = 'basic') {
 }
 function edit(item, tab = 'basic') {
   const {host} = item;
+  $('new-template-card').hidden = true;
   formDirty = false;
   $('docker-config').value = $('docker-daemon-config').value = '';
   selectedId = host.id; $('id').value = host.id; $('name').value = host.name; $('host').value = host.host; $('username').value = host.username; $('port').value = host.port; $('remote-port').value = host.remote_port; $('auto-connect').checked = !!host.auto_connect; $('auto-reconnect').checked = host.auto_reconnect; $('identity-file').value = host.identity_file || ''; $('ssh-config').value = host.ssh_config || ''; $('proxy-jump').value = host.proxy_jump || ''; $('docker-mirrors').value = (host.docker_registry_mirrors || []).join('\n');
@@ -466,6 +472,7 @@ async function refresh() {
     $('last-refresh').textContent = `刚刚同步 · ${new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}`;
     const current = hosts.find(item => item.host.id === selectedId);
     if (current) updateActions(current);
+    if (current && sidebarChanged && activeTab === 'mirrors') mirrors.updateTunnel(current);
   } catch (error) {
     if (version !== refreshVersion) return;
     $('last-refresh').textContent = '同步失败';
@@ -626,12 +633,19 @@ $('proxy-test-editors').onclick = (event) => {
 $('host-form').onsubmit = async (event) => {
   event.preventDefault();
   const host = formHost();
+  const template = !selectedId && value('new-template');
   try {
     await invoke('save_host', { host });
     portChecks.delete(host.id);
     await refresh();
     const current = hosts.find(item => item.host.id === host.id);
-    if (current && value('id') === host.id && JSON.stringify(host) === JSON.stringify(formHost())) edit(current, activeTab);
+    if (current && value('id') === host.id && JSON.stringify(host) === JSON.stringify(formHost())) {
+      if (template && template === value('new-template')) {
+        edit(current, 'mirrors');
+        return mirrors.initialize(template);
+      }
+      edit(current, activeTab);
+    }
     message('主机已保存');
   } catch (error) { message(String(error), true); }
 };
@@ -679,6 +693,11 @@ $('confirm-import').onclick = async () => {
     if (current && items.some(item => item.candidate.existing_id === selectedId)) edit(current, activeTab);
     message(`已导入 ${result.imported} 台主机，跳过 ${result.skipped} 台`);
   } catch (error) { showImportError(String(error)); updateImportCount(); }
+};
+$('open-health').onclick = async () => {
+  if (!selectedId || !await canSwitch()) return;
+  setTab('mirrors');
+  mirrors.selectView('health');
 };
 $('home-button').onclick = async () => { if (await canSwitch()) setTab('overview'); };
 tabs.forEach(tab => {
@@ -736,6 +755,7 @@ $('delete').onclick = async () => {
   const id = selectedId;
   const host = hosts.find(item => item.host.id === id)?.host;
   if (!host) return message('请先选择主机', true);
+  if (host.applied_changes.some(change => change.target.startsWith('mirror:'))) return message('请先在「镜像源」页扫描并恢复已管理的源，再删除主机。', true);
   if (host.applied_changes.length) return message('请先在「操作」页点击 Shell 环境下的「移除并恢复」，再删除主机。', true);
   if (!await confirmAction(`删除主机「${host.name}」？`, '将停止该主机的隧道并从 ProxyGo 移除记录。本机 SSH Config 文件会保留。', '确认删除')) return;
   $('delete').disabled = true;
