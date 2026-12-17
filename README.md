@@ -12,11 +12,43 @@ ProxyGo 是一个 Rust + Tauri 2 桌面工具，把本机的 HTTP、HTTPS 或 SO
 
 ## 桌面安装包
 
-在 [GitHub Actions 构建记录](https://github.com/wcode-wzx/ProxyGo/actions/workflows/desktop-build.yml) 选择成功的构建，下载对应平台的工件并解压。每份工件包含安装包和 `SHA256SUMS.txt`，保留 90 天。工作流只上传构建产物，不创建 GitHub Release。
+从 [GitHub Releases](https://github.com/wcode-wzx/ProxyGo/releases) 下载同一版本的安装包和 `SHA256SUMS.txt`，放在同一个文件夹里。只需下载自己平台的安装包。
 
-- **macOS** · `ProxyGo-macOS-universal` 包含兼容 Apple Silicon 和 Intel 的 DMG。打开映像，将 ProxyGo 拖入“应用程序”。应用使用临时签名，未进行 Apple 公证。
-- **Windows** · `ProxyGo-Windows-x64` 包含当前用户安装的 NSIS 程序，支持简体中文和英文。安装包未使用发布者证书签名。
-- 两个平台都需要系统能运行 `ssh`。切换到安装版前，请先从托盘退出正在运行的开发版。如已开启登录自启，请在安装版中重新设置。
+| 平台 | v0.1.0 安装包 |
+| --- | --- |
+| macOS 11 及以上（Apple Silicon 和 Intel） | `ProxyGo_0.1.0_universal.dmg` |
+| Windows x64 | `ProxyGo_0.1.0_x64-setup.exe` |
+
+如果版本尚未发布，可登录 GitHub，在 [GitHub Actions](https://github.com/wcode-wzx/ProxyGo/actions/workflows/desktop-build.yml) 中选择一次成功的构建，下载 `ProxyGo-macOS-universal` 或 `ProxyGo-Windows-x64` 并解压。每份构建产物保留 90 天，内含对应平台的安装包和校验文件。
+
+### 安装前校验 SHA-256
+
+在安装包所在的文件夹打开终端，按平台运行下面的命令。示例使用 v0.1.0，其他版本请替换文件名。
+
+**macOS** 只校验 DMG。输出文件名和 `OK` 表示通过。
+
+```bash
+grep -F '  ProxyGo_0.1.0_universal.dmg' SHA256SUMS.txt | shasum -a 256 -c -
+```
+
+**Windows PowerShell** 只校验 EXE。输出 `True` 且没有报错表示通过。
+
+```powershell
+$file = 'ProxyGo_0.1.0_x64-setup.exe'
+$hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+(Get-Content .\SHA256SUMS.txt) -contains "$hash  $file"
+```
+
+**校验失败、找不到对应记录或来源不明时，请停止安装。** SHA-256 只能确认文件与清单一致，无法验证发布者身份。请从本仓库获取安装包和清单。
+
+### 首次安装与安全提示
+
+先在终端运行 `ssh -V`，确认系统已安装 OpenSSH 客户端。如果正在使用开发版，请先从托盘选择“退出并停止全部隧道”。如已开启登录自启，请在安装版中重新设置。
+
+- **macOS** 打开 DMG，将 ProxyGo 拖入“应用程序”，再从那里启动。应用使用临时签名，未经 Apple 公证。若首次打开时提示无法验证开发者，请先阅读 [Apple 的安全说明](https://support.apple.com/zh-cn/102445)。仅在信任来源、校验通过且了解风险时，才可在“系统设置 → 隐私与安全性”中选择“仍要打开”。
+- **Windows** 双击 EXE，按向导为当前用户安装，可选择简体中文或英文。安装包未使用发布者证书签名，[Microsoft Defender SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) 可能提示无法识别此应用。仅在信任来源、校验通过且设备策略允许时，才可选择“更多信息 → 仍要运行”。
+
+如果系统报告文件损坏、检测到恶意软件或组织策略禁止运行，请停止安装。无需关闭系统安全防护。
 
 ## 界面预览
 
