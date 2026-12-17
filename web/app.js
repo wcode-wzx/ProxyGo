@@ -1,0 +1,253 @@
+const invoke = window.__TAURI__.core.invoke;
+let hosts = [];
+let selectedId = null;
+let formDirty = false;
+let proxyResults = {};
+const $ = (id) => document.getElementById(id);
+const value = (id) => $(id).value.trim();
+let messageTimer;
+const message = (text, error = false) => { $('message-text').textContent = text; $('message').className = `toast ${error ? 'error' : ''}`; $('message').hidden = false; $('message').querySelector('.toast-icon').textContent = error ? '!' : '✓'; clearTimeout(messageTimer); messageTimer = setTimeout(() => { $('message').hidden = true; }, 6000); };
+function escapeHtml(text) { const div = document.createElement('div'); div.textContent = text; return div.innerHTML; }
+function defaultProxyTests() { return [{ id: 'google', name: 'Google', icon: 'G', url: 'https://www.google.com/generate_204' }, { id: 'github', name: 'GitHub', icon: '⌘', url: 'https://github.com/' }]; }
+function proxyTestRows() { return [...document.querySelectorAll('.proxy-test-editor')].map((row) => ({ id: row.dataset.id, name: row.querySelector('.proxy-test-name').value.trim(), icon: row.querySelector('.proxy-test-icon').value.trim(), url: row.querySelector('.proxy-test-url').value.trim() })); }
+function renderProxyTestEditors(tests) {
+  const container = $('proxy-test-editors');
+  container.innerHTML = '';
+  for (const test of tests) {
+    const row = document.createElement('div');
+    row.className = 'proxy-test-editor'; row.dataset.id = test.id;
+    row.innerHTML = `<label class="proxy-test-icon-field">图标<input class="proxy-test-icon" maxlength="8" value="${escapeHtml(test.icon)}" /></label><label>名称<input class="proxy-test-name" maxlength="64" value="${escapeHtml(test.name)}" /></label><label class="proxy-test-url-field">测试地址<input class="proxy-test-url" type="url" maxlength="2048" value="${escapeHtml(test.url)}" /></label><button type="button" class="text-button small proxy-test-remove" title="删除测试目标">删除</button>`;
+    container.appendChild(row);
+  }
+}
+function renderProxyTestResults(tests) {
+  const container = $('proxy-test-results');
+  container.innerHTML = tests.length ? tests.map((test) => `<article class="proxy-test-result" data-test-id="${escapeHtml(test.id)}"><span class="proxy-result-icon">${escapeHtml(test.icon)}</span><div class="proxy-result-copy"><strong>${escapeHtml(test.name)}</strong><small>${escapeHtml(test.url)}</small></div><span class="proxy-result-latency">${escapeHtml(proxyResults[test.id] || '未测试')}</span><button type="button" class="secondary-button small proxy-run-test">测试</button></article>`).join('') : '<p class="field-help">还没有测试目标，请到配置页添加。</p>';
+}
+const tabs = document.querySelectorAll('#dashboard [data-tab]');
+let activeTab = 'overview';
+function setTab(name) {
+  activeTab = name;
+  const overview = name === 'overview';
+  if (overview) {
+    selectedId = null;
+    $('id').value = '';
+    document.querySelectorAll('.host-item').forEach((item) => item.classList.remove('selected'));
+  }
+  $('welcome').hidden = !overview;
+  $('editor').hidden = overview;
+  tabs.forEach(tab => {
+    if (tab.dataset.tab === name) tab.setAttribute('aria-current', 'page');
+    else tab.removeAttribute('aria-current');
+    if (tab.dataset.tab === 'operations') tab.disabled = !selectedId;
+  });
+  document.querySelectorAll('[data-panel]').forEach((panel) => { panel.hidden = panel.dataset.panel !== name; });
+  const tabLabel = document.querySelector(`#dashboard [data-tab="${name}"]`)?.textContent || name;
+  $('breadcrumb').textContent = overview ? '工作台' : `${$('editor-title').textContent} · ${tabLabel}`;
+  $('workspace').scrollTop = 0;
+}
+function emptyForm(tab = 'basic') {
+  formDirty = false;
+  $('docker-config').value = '';
+  $('test-ssh').disabled = $('test-proxy').disabled = true;
+  selectedId = null; $('host-form').reset(); $('id').value = `host-${Date.now()}`; $('port').value = 22; $('remote-port').value = 18080; $('auto-reconnect').checked = true; $('proxy-host').value = '127.0.0.1'; $('proxy-port').value = 7890;
+  proxyResults = {};
+  renderProxyTestEditors(defaultProxyTests()); renderProxyTestResults(defaultProxyTests());
+  $('editor-title').textContent = '新增主机'; $('editor-subtitle').textContent = '配置 SSH 连接和本地代理来源'; $('connection-badge').className = 'status-badge stopped'; $('connection-status').textContent = '未连接'; $('delete').hidden = true; document.querySelectorAll('.host-item').forEach((item) => item.classList.remove('selected'));
+  $('generate-docker').disabled = true;
+  setTab(tab);
+  updateRoutePreview();
+}
+function edit(item, tab = 'basic') {
+  const {host} = item;
+  formDirty = false;
+  $('docker-config').value = $('docker-daemon-config').value = '';
+  selectedId = host.id; $('id').value = host.id; $('name').value = host.name; $('host').value = host.host; $('username').value = host.username; $('port').value = host.port; $('remote-port').value = host.remote_port; $('auto-reconnect').checked = host.auto_reconnect; $('identity-file').value = host.identity_file || ''; $('ssh-config').value = host.ssh_config || ''; $('proxy-jump').value = host.proxy_jump || ''; $('docker-mirrors').value = (host.docker_registry_mirrors || []).join('\n');
+  renderProxyTestEditors(host.proxy_tests || defaultProxyTests()); renderProxyTestResults(host.proxy_tests || defaultProxyTests());
+  $('proxy-kind').value = host.local_proxy.kind; $('proxy-host').value = host.local_proxy.host; $('proxy-port').value = host.local_proxy.port; $('editor-title').textContent = host.name; $('editor-subtitle').textContent = `${host.username}@${host.host}:${host.port}`; $('delete').hidden = false;
+  setTab(tab);
+  updateActions(item);
+  document.querySelectorAll('.host-item').forEach((item) => item.classList.toggle('selected', item.dataset.id === host.id));
+}
+function updateActions({host, status, error}) {
+  const running = status === 'connected';
+  const reconnecting = status === 'reconnecting';
+  const applied = host.applied_changes.some(change => change.target === 'shell');
+  $('test-ssh').disabled = formDirty;
+  $('test-proxy').disabled = formDirty || !running;
+  $('start').disabled = formDirty || running || reconnecting;
+  $('stop').disabled = !running && !reconnecting;
+  $('apply-shell').disabled = formDirty || !running || applied;
+  $('remove-shell').disabled = !applied;
+  $('delete').disabled = applied;
+  $('generate-docker').disabled = formDirty;
+  $('shell-status').textContent = reconnecting ? '隧道重连中…' : (applied ? (running ? 'Shell 已配置' : 'Shell 已配置 · 隧道已停止，可重新开启或移除配置') : 'Shell 未配置');
+  $('shell-status').title = error || '';
+  if (error && reconnecting) $('shell-status').textContent += ` · ${error}`;
+  const badge = $('connection-badge');
+  badge.className = `status-badge ${status}`;
+  badge.title = error || '';
+  $('connection-status').textContent = status === 'connected' ? '隧道已连接' : status === 'reconnecting' ? '正在重连' : '未连接';
+  $('dirty').hidden = !formDirty;
+  renderProxyTestResults(host.proxy_tests || defaultProxyTests());
+  updateRoutePreview();
+}
+function updateRoutePreview() { const proxyHost = value('proxy-host') || '127.0.0.1'; const proxyPort = value('proxy-port') || '7890'; const remotePort = value('remote-port') || '18080'; $('route-preview').innerHTML = `${escapeHtml(proxyHost)}:${escapeHtml(proxyPort)} <b>→ SSH →</b> 127.0.0.1:${escapeHtml(remotePort)}`; }
+function render() {
+  $('hosts').innerHTML = ''; $('empty').hidden = hosts.length !== 0; $('host-count').textContent = hosts.length;
+  for (const item of hosts) {
+    const card = document.createElement('div');
+    card.className = `host-item ${item.host.id === selectedId ? 'selected' : ''}`;
+    card.dataset.id = item.host.id;
+    const state = item.status === 'reconnecting' ? `重连中…${item.retry_in ? ` ${item.retry_in}s` : ''}` : (item.status === 'connected' ? '隧道运行中' : '已停止');
+    card.title = item.error || '';
+    card.innerHTML = `<button class="host-summary" type="button"><strong>${escapeHtml(item.host.name)}</strong><span>${escapeHtml(item.host.username)}@${escapeHtml(item.host.host)}</span><em class="${item.status === 'connected' ? 'online' : ''}">${state}${item.host.applied_changes.length ? ' · Shell 已配置' : ''}</em></button><div class="host-quick-actions"><button type="button" data-action="tunnel" title="${item.status === 'connected' ? '停止隧道' : '开启隧道'}">${item.status === 'connected' ? '■' : '▶'}</button><button type="button" data-action="ssh" title="测试 SSH">SSH</button><button type="button" data-action="proxy" title="测试代理">⇄</button><button type="button" data-action="shell" title="${item.host.applied_changes.length ? '移除 Shell 代理' : '应用 Shell 代理'}">$</button><button type="button" data-action="docker" title="Docker 配置">▣</button><button type="button" data-action="edit" title="编辑配置">⚙</button></div>`;
+    card.onclick = async (event) => {
+      const action = event.target.closest('[data-action]')?.dataset.action;
+      if (!action) return openHost(item, 'operations');
+      event.stopPropagation();
+      await quickAction(item, action);
+    };
+    $('hosts').appendChild(card);
+  }
+}
+function openHost(item, tab) {
+  if (selectedId === item.host.id) setTab(tab);
+  else if (canSwitch()) edit(item, tab);
+}
+async function quickAction(item, action) {
+  const id = item.host.id;
+  if (action === 'edit' || action === 'docker') return openHost(item, action === 'edit' ? 'basic' : 'docker');
+  try {
+    if (action === 'tunnel') await invoke(item.status === 'connected' || item.status === 'reconnecting' ? 'stop_tunnel' : 'start_tunnel', { id });
+    if (action === 'ssh') await invoke('test_ssh', { id });
+    if (action === 'proxy') { openHost(item, 'operations'); return; }
+    if (action === 'shell') {
+      if (item.host.applied_changes.length) {
+        if (!confirm('移除该主机的 Shell 代理配置并按安全策略恢复？')) return;
+        await invoke('remove_shell', { id });
+      } else {
+        await invoke('apply_shell', { id });
+      }
+    }
+    message(action === 'tunnel' ? (item.status === 'connected' || item.status === 'reconnecting' ? 'SSH 隧道已停止' : 'SSH 隧道已开启') : action === 'ssh' ? 'SSH 连接成功' : action === 'proxy' ? '代理访问测试成功' : item.host.applied_changes.length ? 'Shell 代理配置已移除' : 'Shell 代理配置已应用');
+    await refresh();
+  } catch (error) { message(String(error), true); }
+}
+async function refresh() {
+  try {
+    const next = await invoke('list_hosts');
+    if (JSON.stringify(next) !== JSON.stringify(hosts)) { hosts = next; render(); }
+    $('last-refresh').textContent = `刚刚同步 · ${new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}`;
+    const current = hosts.find(item => item.host.id === selectedId);
+    if (current) updateActions(current);
+  } catch (error) { message(String(error), true); }
+}
+function formHost() { return { id: value('id'), name: value('name'), host: value('host'), port: Number(value('port')), username: value('username'), identity_file: value('identity-file') || null, ssh_config: value('ssh-config') || null, proxy_jump: value('proxy-jump') || null, docker_registry_mirrors: $('docker-mirrors').value.split('\n').map(item => item.trim()).filter(Boolean), remote_port: Number(value('remote-port')), auto_reconnect: $('auto-reconnect').checked, applied_changes: [], proxy_tests: proxyTestRows(), local_proxy: { kind: value('proxy-kind'), host: value('proxy-host'), port: Number(value('proxy-port')) } }; }
+function canSwitch() { return !formDirty || confirm('放弃未保存的主机修改？'); }
+$('host-form').addEventListener('input', () => {
+  formDirty = true;
+  $('docker-config').value = $('docker-daemon-config').value = '';
+  const current = hosts.find(item => item.host.id === selectedId);
+  if (current) updateActions(current);
+  updateRoutePreview();
+});
+$('add-proxy-test').onclick = () => {
+  const tests = proxyTestRows();
+  tests.push({ id: `test-${Date.now()}`, name: '新测试', icon: '●', url: 'https://' });
+  renderProxyTestEditors(tests);
+  formDirty = true;
+};
+$('proxy-test-editors').onclick = (event) => {
+  if (!event.target.closest('.proxy-test-remove')) return;
+  event.target.closest('.proxy-test-editor').remove();
+  formDirty = true;
+};
+$('host-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const host = formHost();
+  try {
+    await invoke('save_host', { host });
+    await refresh();
+    const current = hosts.find(item => item.host.id === host.id);
+    if (current && value('id') === host.id && JSON.stringify(host) === JSON.stringify(formHost())) edit(current, activeTab);
+    message('主机已保存');
+  } catch (error) { message(String(error), true); }
+};
+$('new-host').onclick = $('top-new').onclick = $('welcome-add').onclick = () => { if (canSwitch()) emptyForm(); };
+$('home-button').onclick = () => { if (canSwitch()) setTab('overview'); };
+tabs.forEach(tab => {
+  tab.onclick = () => {
+    const name = tab.dataset.tab;
+    if (name === activeTab) return;
+    if (!canSwitch()) return;
+    if (!selectedId) emptyForm(name);
+    else setTab(name);
+  };
+});
+$('host-form').addEventListener('invalid', event => {
+  const panel = event.target.closest('[data-panel]');
+  if (panel?.hidden) setTab(panel.dataset.panel);
+}, true);
+$('close-message').onclick = () => { clearTimeout(messageTimer); $('message').hidden = true; };
+$('refresh').onclick = refresh;
+$('delete').onclick = async () => {
+  const id = selectedId;
+  if (!id || !confirm('删除主机并停止其隧道？')) return;
+  try {
+    await invoke('delete_host', { id });
+    if (selectedId === id) {
+      selectedId = null;
+      formDirty = false;
+      $('host-form').reset();
+      $('id').value = '';
+      setTab('overview');
+    }
+    await refresh();
+    message('主机已删除');
+  } catch (error) { message(String(error), true); }
+};
+$('test-ssh').onclick = async () => { if (!selectedId) return message('请先保存并选择主机', true); try { message(await invoke('test_ssh', { id: selectedId })); } catch (error) { message(String(error), true); } };
+$('test-proxy').onclick = async () => { if (!selectedId) return message('请先保存并选择主机', true); try { message(await invoke('test_proxy', { id: selectedId })); } catch (error) { message(String(error), true); } };
+$('proxy-test-results').onclick = async (event) => {
+  const button = event.target.closest('.proxy-run-test');
+  if (!button) return;
+  const item = hosts.find(entry => entry.host.id === selectedId);
+  const test = item?.host.proxy_tests?.find(entry => entry.id === button.closest('[data-test-id]')?.dataset.testId);
+  if (test) await runProxyTest(test);
+};
+async function runProxyTest(test) {
+  if (!selectedId) return;
+  proxyResults[test.id] = '测试中…'; renderProxyTestResults(hosts.find(item => item.host.id === selectedId)?.host.proxy_tests || []);
+  try {
+    const result = await invoke('test_proxy_target', { id: selectedId, target: test });
+    proxyResults[test.id] = `${result.latency_ms} ms`;
+  } catch (error) { proxyResults[test.id] = '失败'; message(String(error), true); }
+  renderProxyTestResults(hosts.find(item => item.host.id === selectedId)?.host.proxy_tests || []);
+}
+$('test-all-proxy').onclick = async () => {
+  const tests = hosts.find(item => item.host.id === selectedId)?.host.proxy_tests || [];
+  for (const test of tests) await runProxyTest(test);
+};
+$('start').onclick = async () => { try { await invoke('start_tunnel', { id: selectedId }); message('SSH 隧道已开启'); await refresh(); } catch (error) { message(String(error), true); } };
+$('stop').onclick = async () => { try { await invoke('stop_tunnel', { id: selectedId }); message('SSH 隧道已停止'); await refresh(); } catch (error) { message(String(error), true); } };
+$('apply-shell').onclick = async () => { try { await invoke('apply_shell', { id: selectedId }); message('Shell 代理配置已应用'); await refresh(); } catch (error) { message(String(error), true); } };
+$('remove-shell').onclick = async () => { try { message(await invoke('remove_shell', { id: selectedId })); await refresh(); } catch (error) { message(String(error), true); } };
+async function generateDocker() {
+  const id = selectedId;
+  try {
+    const config = await invoke('docker_config', { id });
+    if (selectedId !== id || formDirty) return;
+    $('docker-config').value = config.compose;
+    $('docker-daemon-config').value = config.daemon;
+    message('Docker runtime、build 和镜像加速配置已生成');
+  } catch (error) { message(String(error), true); }
+}
+async function copyValue(id) { const text = $(id).value || $('docker-build-config').textContent; try { await navigator.clipboard.writeText(text); message('配置已复制'); } catch { $(id).focus(); $(id).select(); message('已选中配置，请按 ⌘C 或 Ctrl+C 复制'); } }
+$('generate-docker').onclick = generateDocker;
+$('copy-docker').onclick = () => copyValue('docker-config');
+$('copy-daemon').onclick = () => copyValue('docker-daemon-config');
+$('copy-build').onclick = () => copyValue('docker-build-config');
+setTab('overview'); refresh();
+setInterval(refresh, 1000);
+

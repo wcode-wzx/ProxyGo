@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#101828" />
+    <title>ProxyGo · SSH 代理桥</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app" id="app">
+      <aside class="sidebar">
+        <div class="brand"><div class="brand-mark"><span></span><span></span><span></span></div><div><strong>ProxyGo</strong><small>SSH 代理桥</small></div></div>
+        <div class="sidebar-label">工作区</div>
+        <div class="workspace-pill"><span class="pulse-dot"></span><span>本地代理工作区</span><button id="refresh" class="icon-button" title="刷新状态" aria-label="刷新状态">↻</button></div>
+        <div class="sidebar-heading"><span>SSH 主机</span><span id="host-count" class="count">0</span></div>
+        <div id="hosts" class="host-list"></div>
+        <div id="empty" class="sidebar-empty"><div class="empty-icon">⌁</div><p>还没有主机</p><small>添加一台服务器开始使用</small></div>
+        <button id="new-host" class="add-host"><span>＋</span>添加 SSH 主机</button>
+        <div class="sidebar-footer"><span class="version-dot"></span><span>ProxyGo 0.1 MVP</span></div>
+      </aside>
+
+      <main class="main-content">
+        <header class="topbar">
+          <div class="breadcrumbs"><span>主机管理</span><span class="slash">/</span><strong id="breadcrumb">工作台</strong></div>
+          <nav id="dashboard" class="dashboard-tabs" aria-label="主机导航">
+            <button class="dashboard-tab" data-tab="overview" aria-controls="welcome" aria-current="page">概览</button>
+            <button class="dashboard-tab" data-tab="operations" aria-controls="selected-actions" disabled>操作</button>
+            <button class="dashboard-tab" data-tab="basic" aria-controls="tab-basic">配置</button>
+            <button class="dashboard-tab" data-tab="docker" aria-controls="tab-docker">Docker</button>
+          </nav>
+          <div class="topbar-actions"><span id="last-refresh" class="last-refresh">状态同步中</span><button id="home-button" class="ghost-button">工作台</button><button id="top-new" class="ghost-button">＋ 新主机</button></div>
+        </header>
+        <div id="message" class="toast" role="status" hidden><span class="toast-icon">✓</span><span id="message-text"></span><button id="close-message" class="toast-close" aria-label="关闭提示">×</button></div>
+
+        <div id="workspace">
+        <section class="content-wrap">
+          <div id="welcome" class="welcome-card"><div class="welcome-copy"><div class="eyebrow">LOCAL PROXY · REMOTE ACCESS</div><h1>把本地代理，<br /><em>安全带到服务器。</em></h1><p>通过 SSH 反向隧道，让没有代理的远程服务器使用你本机的网络出口。</p><button id="welcome-add" class="primary-button">开始添加主机 <span>→</span></button></div><div class="welcome-visual"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="visual-node local"><span class="node-icon">⌂</span><b>本地</b><small>代理出口</small></div><div class="visual-line"><i></i><i></i><i></i></div><div class="visual-node remote"><span class="node-icon">▣</span><b>远程</b><small>SSH 主机</small></div></div></div>
+
+          <section id="editor" class="editor-shell" hidden>
+            <div class="editor-heading"><div><div class="eyebrow">CONNECTION PROFILE</div><h1 id="editor-title">新增主机</h1><p id="editor-subtitle">配置 SSH 连接和本地代理来源</p></div><div class="heading-actions"><button id="delete" class="delete-button" hidden>删除主机</button><div id="connection-badge" class="status-badge stopped"><span class="status-dot"></span><span id="connection-status">未连接</span></div></div></div>
+
+            <form id="host-form" class="profile-form">
+              <input id="id" type="hidden" />
+              <div id="tab-basic" class="tab-panel" data-panel="basic">
+                <div class="form-card"><div class="card-heading"><div class="card-icon blue">⌁</div><div><h2>SSH 连接</h2><p>服务器登录信息</p></div></div><div class="form-grid connection-grid"><label>显示名称<input id="name" required placeholder="例如：开发服务器" /></label><label>服务器地址<input id="host" required placeholder="server.example.com 或 192.168.1.10" /></label><label>用户名<input id="username" required placeholder="root" autocomplete="username" /></label><label>SSH 端口<input id="port" type="number" min="1" max="65535" value="22" required /></label><label class="wide">私钥路径 <span class="optional">可选，留空使用 SSH Agent</span><input id="identity-file" placeholder="~/.ssh/id_ed25519" /></label></div></div>
+                 <div class="form-card"><div class="card-heading"><div class="card-icon purple">◈</div><div><h2>本地代理</h2><p>选择要转发到远程的代理出口</p></div></div><div class="form-grid proxy-grid"><label>协议类型<select id="proxy-kind"><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select></label><label>代理地址<input id="proxy-host" value="127.0.0.1" required placeholder="127.0.0.1" /></label><label>代理端口<input id="proxy-port" type="number" min="1" max="65535" value="7890" required /></label><label>远程监听端口<input id="remote-port" type="number" min="1" max="65535" value="18080" required /></label></div><div class="route-preview"><span class="preview-label">转发路径</span><code id="route-preview">127.0.0.1:7890 <b>→ SSH →</b> 127.0.0.1:18080</code></div></div>
+                 <div class="form-card proxy-target-card"><div class="card-heading"><div class="card-icon green">◉</div><div><h2>代理测试目标</h2><p>操作页会通过远程代理测试这些地址并显示延迟</p></div></div><div id="proxy-test-editors"></div><button id="add-proxy-test" type="button" class="text-button small">＋ 添加测试目标</button></div>
+                <div class="form-card compact-card"><div class="card-heading"><div class="card-icon green">↻</div><div><h2>连接策略</h2><p>网络短暂中断时保持可用</p></div></div><label class="switch-row"><span><b>自动重连</b><small>断线后按 1 / 2 / 4 / 8 秒逐步重试，最长间隔 60 秒</small></span><input id="auto-reconnect" class="switch" type="checkbox" checked /><i></i></label></div>
+                <details class="form-card advanced-options">
+                  <summary>SSH 高级选项 <span>SSH config / ProxyJump</span></summary>
+                  <div class="form-grid advanced-grid">
+                    <label>SSH config 路径 <span class="optional">可选</span><input id="ssh-config" placeholder="~/.ssh/config" /></label>
+                    <label>ProxyJump 跳板机 <span class="optional">可选，支持 user@host:port</span><input id="proxy-jump" placeholder="bastion.example.com" /></label>
+                  </div>
+                  <p class="field-help">留空时使用系统默认 SSH 配置。ProxyJump 会传给 OpenSSH 的 <code>-J</code> 参数。</p>
+                </details>
+              </div>
+
+              <div id="tab-docker" class="tab-panel" data-panel="docker" hidden><div class="form-card"><div class="card-heading"><div class="card-icon orange">▣</div><div><h2>Docker 镜像加速</h2><p>为 Docker daemon 配置国内或企业 registry mirror</p></div></div><label>镜像地址 <span class="optional">每行一个，仅支持 http(s)</span><textarea id="docker-mirrors" rows="5" placeholder="https://你的镜像服务地址"></textarea></label><p class="field-help">ProxyGo 不内置可能失效的公共镜像；可填写你信任的云厂商、企业 Harbor 或自建镜像地址。</p></div><div class="docker-card"><div class="docker-heading"><div><h3>Docker 配置预览</h3><p>运行时代理、build 代理和 daemon 镜像加速分开生成</p></div><button id="generate-docker" type="button" class="secondary-button small">生成全部配置</button></div><div class="docker-config-grid"><div><div class="config-label">Compose · runtime + build</div><textarea id="docker-config" readonly placeholder="生成后显示 Compose 配置"></textarea><button id="copy-docker" type="button" class="text-copy">复制 Compose</button></div><div><div class="config-label">Docker daemon · registry mirrors</div><textarea id="docker-daemon-config" readonly placeholder="生成后显示 daemon.json 片段"></textarea><button id="copy-daemon" type="button" class="text-copy">复制 daemon.json</button></div></div><div class="docker-build-preview"><div class="config-label">BuildKit / build 代理</div><code id="docker-build-config">构建参数包含 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 和 NO_PROXY。</code><button id="copy-build" type="button" class="text-copy">复制提示</button></div></div></div>
+
+              <div class="form-footer"><span class="required-hint"><i></i> 修改配置后需要保存</span><div class="button-row"><button id="test-ssh" type="button" class="secondary-button">测试 SSH</button><button id="test-proxy" type="button" class="secondary-button">测试代理</button><button id="save-host" type="submit" class="primary-button">保存主机 <span>→</span></button></div></div>
+            </form>
+
+            <section id="selected-actions" class="operations tab-panel" data-panel="operations" hidden><div class="operations-heading"><div><div class="eyebrow">OPERATIONS</div><h2>隧道与 Shell</h2></div><span id="shell-status" class="operation-state"></span></div><p id="dirty" class="dirty-notice" hidden>当前表单有未保存修改。请保存后再执行操作。</p><div class="operation-grid"><div class="operation-card tunnel-card"><div class="operation-card-top"><div class="operation-symbol blue-bg">⇄</div><div><h3>SSH 反向隧道</h3><p>把远程端口连接到本地代理</p></div></div><div class="operation-buttons"><button id="start" class="primary-button small">开启隧道</button><button id="stop" class="secondary-button small">停止</button></div><div class="operation-note">隧道仅绑定远程 <code>127.0.0.1</code>，不会暴露到公网</div></div><div class="operation-card shell-card"><div class="operation-card-top"><div class="operation-symbol green-bg">$</div><div><h3>Shell 环境</h3><p>为新 Bash 会话设置代理变量</p></div></div><div class="operation-buttons"><button id="apply-shell" class="secondary-button small">应用到 Shell</button><button id="remove-shell" class="text-button small">移除并恢复</button></div><div class="operation-note">移除时自动检查外部修改，保留用户内容</div></div></div><div class="proxy-results-card"><div class="operations-heading"><div><div class="eyebrow">PROXY CHECK</div><h2>代理延迟测试</h2></div><button id="test-all-proxy" type="button" class="secondary-button small">测试全部</button></div><div id="proxy-test-results" class="proxy-test-results"></div></div></section>
+          </section>
+        </section>
+        </div>
+      </main>
+    </div>
+    <script src="app.js"></script>
+  </body>
+</html>
