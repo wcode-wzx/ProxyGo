@@ -5,7 +5,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -260,22 +260,158 @@ fn run_command(command: &mut Command, label: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn ssh_config_aliases(path: &PathBuf) -> Result<Vec<String>, String> {
-    let text =
-        fs::read_to_string(path).map_err(|error| format!("读取 SSH config 失败: {error}"))?;
-    let mut aliases = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let mut parts = line.split_whitespace();
-        let Some(keyword) = parts.next() else {
-            continue;
+fn ssh_config_include_patterns(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let keyword = parts.next()?;
+            keyword.eq_ignore_ascii_case("include").then(|| {
+                parts
+                    .take_while(|value| !value.starts_with('#'))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+        })
+        .flatten()
+        .collect()
+}
+
+fn wildcard_match(pattern: &str, value: &str) -> bool {
+    let (mut pattern_index, mut value_index, mut star, mut checkpoint) = (0, 0, None, 0);
+    let pattern = pattern.as_bytes();
+    let value = value.as_bytes();
+    while value_index < value.len() {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == value[value_index] || pattern[pattern_index] == b'?')
+        {
+            pattern_index += 1;
+            value_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            star = Some(pattern_index);
+            pattern_index += 1;
+            checkpoint = value_index;
+        } else if let Some(star_index) = star {
+            pattern_index = star_index + 1;
+            checkpoint += 1;
+            value_index = checkpoint;
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+fn expand_ssh_include(base: &Path, pattern: &str) -> Vec<PathBuf> {
+    let pattern = if let Some(rest) = pattern.strip_prefix("~/") {
+        dirs::home_dir().map_or_else(|| PathBuf::from(pattern), |home| home.join(rest))
+    } else {
+        let path = PathBuf::from(pattern);
+        if path.is_absolute() {
+            path
+        } else {
+            base.parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join(path)
+        }
+    };
+    let mut matches = Vec::new();
+    expand_ssh_include_path(&pattern, PathBuf::new(), &mut matches);
+    matches
+}
+
+fn expand_ssh_include_path(pattern: &Path, current: PathBuf, matches: &mut Vec<PathBuf>) {
+    let Some(component) = pattern.components().next() else {
+        if current.is_file() {
+            matches.push(current);
+        }
+        return;
+    };
+    let remainder = pattern
+        .strip_prefix(component.as_os_str())
+        .unwrap_or(pattern);
+    let name = component.as_os_str().to_string_lossy();
+    let current = if name == "/" {
+        PathBuf::from("/")
+    } else if name == "." {
+        current
+    } else if name == ".." {
+        current
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf()
+    } else {
+        current.join(component.as_os_str())
+    };
+    if name.contains('*') || name.contains('?') {
+        let parent = if current == component.as_os_str() {
+            PathBuf::from(".")
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_path_buf()
         };
-        if !keyword.eq_ignore_ascii_case("host") {
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if wildcard_match(&name, &entry.file_name().to_string_lossy()) {
+                    let mut next = entry.path();
+                    if !remainder.as_os_str().is_empty() {
+                        next.push(remainder);
+                    }
+                    expand_ssh_include_path(&next, PathBuf::new(), matches);
+                }
+            }
+        }
+    } else if remainder.as_os_str().is_empty() {
+        if current.is_file() {
+            matches.push(current);
+        }
+    } else {
+        expand_ssh_include_path(remainder, current, matches);
+    }
+}
+
+fn ssh_config_files(path: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    let mut visited = HashSet::new();
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let current = current
+            .canonicalize()
+            .map_err(|error| format!("读取 SSH config {} 失败: {error}", current.display()))?;
+        if !visited.insert(current.clone()) {
             continue;
         }
-        for alias in parts.take_while(|value| !value.starts_with('#')) {
-            if !alias.contains('*') && !alias.contains('?') && !alias.starts_with('!') {
-                aliases.push(alias.into());
+        let text = fs::read_to_string(&current)
+            .map_err(|error| format!("读取 SSH config {} 失败: {error}", current.display()))?;
+        for include in ssh_config_include_patterns(&text) {
+            pending.extend(expand_ssh_include(&current, &include));
+        }
+        files.push(current);
+    }
+    Ok(files)
+}
+
+fn ssh_config_aliases(path: &Path) -> Result<Vec<String>, String> {
+    let mut aliases = Vec::new();
+    for file in ssh_config_files(path)? {
+        let text =
+            fs::read_to_string(&file).map_err(|error| format!("读取 SSH config 失败: {error}"))?;
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(keyword) = parts.next() else {
+                continue;
+            };
+            if !keyword.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            for alias in parts.take_while(|value| !value.starts_with('#')) {
+                if !alias.contains('*') && !alias.contains('?') && !alias.starts_with('!') {
+                    aliases.push(alias.into());
+                }
             }
         }
     }
@@ -284,41 +420,97 @@ fn ssh_config_aliases(path: &PathBuf) -> Result<Vec<String>, String> {
     Ok(aliases)
 }
 
+fn ssh_config_warnings(path: &Path) -> Result<Vec<String>, String> {
+    let files = ssh_config_files(path)?;
+    let mut includes = Vec::new();
+    let mut has_match = false;
+    for file in files {
+        let text =
+            fs::read_to_string(&file).map_err(|error| format!("读取 SSH config 失败: {error}"))?;
+        includes.extend(ssh_config_include_patterns(&text));
+        has_match |= text.lines().any(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|keyword| keyword.eq_ignore_ascii_case("match"))
+        });
+    }
+    includes.sort();
+    includes.dedup();
+    let mut warnings = Vec::new();
+    if !includes.is_empty() {
+        warnings.push(format!(
+            "配置包含 Include（{}），导入后继续使用原 SSH config",
+            includes.join(", ")
+        ));
+    }
+    if has_match {
+        warnings.push("配置包含 Match 条件，已使用 ssh -G 按当前别名解析".into());
+    }
+    Ok(warnings)
+}
+
 fn ssh_config_values(path: &PathBuf, alias: &str) -> Result<SshHostCandidate, String> {
     let mut command = Command::new("ssh");
     command.args(["-G", "-F"]).arg(path).arg(alias);
     let output = run_command(&mut command, "解析 SSH config")?;
-    let mut values = HashMap::new();
+    let mut values: HashMap<&str, Vec<String>> = HashMap::new();
     for line in output.lines() {
         let mut parts = line.splitn(2, char::is_whitespace);
         if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
-            values.insert(key, value.trim().to_string());
+            values
+                .entry(key)
+                .or_default()
+                .push(value.trim().to_string());
         }
     }
     let hostname = values
         .get("hostname")
-        .filter(|value| !value.is_empty() && *value != "none")
+        .and_then(|values| values.first())
+        .filter(|value| !value.is_empty() && value.as_str() != "none")
         .cloned()
         .ok_or_else(|| format!("主机 {alias} 没有有效的 HostName"))?;
     let username = values
         .get("user")
-        .filter(|value| !value.is_empty() && *value != "none")
+        .and_then(|values| values.first())
+        .filter(|value| !value.is_empty() && value.as_str() != "none")
         .cloned()
         .unwrap_or_default();
     let port = values
         .get("port")
+        .and_then(|values| values.first())
         .and_then(|value| value.parse().ok())
         .unwrap_or(22);
-    let identity_file = values
+    let identity_files = values
         .get("identityfile")
-        .and_then(|value| (!value.is_empty() && value != "none").then(|| value.clone()));
+        .into_iter()
+        .flatten()
+        .filter(|value| !value.is_empty() && value.as_str() != "none")
+        .cloned()
+        .collect::<Vec<_>>();
+    let identity_file = identity_files.first().cloned();
     let proxy_jump = values
         .get("proxyjump")
-        .and_then(|value| (!value.is_empty() && value != "none").then(|| value.clone()));
-    let warning = values
+        .and_then(|values| values.first())
+        .filter(|value| !value.is_empty() && value.as_str() != "none")
+        .cloned();
+    let mut warnings = ssh_config_warnings(path)?;
+    if identity_files.len() > 1 {
+        warnings.push(format!(
+            "此主机配置了 {} 个 IdentityFile，导入首个路径：{}",
+            identity_files.len(),
+            identity_files[0]
+        ));
+    }
+    if values
         .get("proxycommand")
-        .filter(|value| *value != "none")
-        .map(|_| "此主机使用 ProxyCommand，导入后仍保留 SSH config 路径".into());
+        .and_then(|values| values.first())
+        .is_some_and(|value| value != "none")
+    {
+        warnings.push("此主机使用 ProxyCommand，导入后仍保留 SSH config 路径".into());
+    }
+    warnings.sort();
+    warnings.dedup();
+    let warning = (!warnings.is_empty()).then(|| warnings.join("；"));
     Ok(SshHostCandidate {
         alias: alias.into(),
         hostname,
@@ -357,6 +549,21 @@ fn parse_proxy_url(value: &str, source: &str) -> Option<DetectedProxy> {
         },
         source: source.into(),
     })
+}
+
+fn detected_proxy(kind: ProxyKind, host: &str, port: u16, source: &str) -> Option<DetectedProxy> {
+    (!host.is_empty() && port > 0).then(|| DetectedProxy {
+        proxy: LocalProxy {
+            kind,
+            host: host.trim_matches(['[', ']']).into(),
+            port,
+        },
+        source: source.into(),
+    })
+}
+
+fn unquote_command_value(value: &str) -> &str {
+    value.trim().trim_matches(['\'', '"'])
 }
 
 fn detect_local_proxies() -> Vec<DetectedProxy> {
@@ -420,6 +627,89 @@ fn detect_local_proxies() -> Vec<DetectedProxy> {
                             },
                             source: label.into(),
                         });
+                    }
+                }
+            }
+        }
+    }
+    if cfg!(target_os = "linux") {
+        let mut mode_command = Command::new("gsettings");
+        mode_command.args(["get", "org.gnome.system.proxy", "mode"]);
+        if run_command(&mut mode_command, "读取 Linux 系统代理模式")
+            .ok()
+            .map(|mode| unquote_command_value(&mode).to_ascii_lowercase())
+            .as_deref()
+            == Some("manual")
+        {
+            for (schema, kind, label) in [
+                (
+                    "org.gnome.system.proxy.http",
+                    ProxyKind::Http,
+                    "Linux HTTP 代理",
+                ),
+                (
+                    "org.gnome.system.proxy.https",
+                    ProxyKind::Https,
+                    "Linux HTTPS 代理",
+                ),
+                (
+                    "org.gnome.system.proxy.socks",
+                    ProxyKind::Socks5,
+                    "Linux SOCKS5 代理",
+                ),
+            ] {
+                let mut host_command = Command::new("gsettings");
+                host_command.args(["get", schema, "host"]);
+                let mut port_command = Command::new("gsettings");
+                port_command.args(["get", schema, "port"]);
+                let host = run_command(&mut host_command, "读取 Linux 代理地址")
+                    .ok()
+                    .map(|value| unquote_command_value(&value).to_string());
+                let port = run_command(&mut port_command, "读取 Linux 代理端口")
+                    .ok()
+                    .and_then(|value| unquote_command_value(&value).parse().ok());
+                if let (Some(host), Some(port)) = (host, port) {
+                    if let Some(proxy) = detected_proxy(kind, &host, port, label) {
+                        proxies.push(proxy);
+                    }
+                }
+            }
+        }
+    }
+    if cfg!(target_os = "windows") {
+        let mut command = Command::new("reg");
+        command.args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ]);
+        if let Ok(output) = run_command(&mut command, "读取 Windows 系统代理") {
+            let mut enabled = false;
+            let mut server = None;
+            for line in output.lines() {
+                let fields = line.split_whitespace().collect::<Vec<_>>();
+                if fields.len() >= 3 && fields[0].eq_ignore_ascii_case("ProxyEnable") {
+                    enabled = fields.last() == Some(&"0x1");
+                } else if fields.len() >= 3 && fields[0].eq_ignore_ascii_case("ProxyServer") {
+                    server = fields.last().copied();
+                }
+            }
+            if enabled {
+                if let Some(server) = server {
+                    for entry in server.split(';') {
+                        let (name, endpoint) = entry.split_once('=').unwrap_or(("http", entry));
+                        let (host, port) = endpoint.rsplit_once(':').unwrap_or((endpoint, "8080"));
+                        let kind = match name.to_ascii_lowercase().as_str() {
+                            "https" => ProxyKind::Https,
+                            "socks" | "socks5" => ProxyKind::Socks5,
+                            _ => ProxyKind::Http,
+                        };
+                        if let Ok(port) = port.parse() {
+                            if let Some(proxy) =
+                                detected_proxy(kind, host, port, "Windows 系统代理")
+                            {
+                                proxies.push(proxy);
+                            }
+                        }
                     }
                 }
             }
@@ -1343,6 +1633,66 @@ mod tests {
         let aliases = ssh_config_aliases(&path).expect("解析 SSH config 失败");
         fs::remove_file(path).ok();
         assert_eq!(aliases, ["Dev", "staging"]);
+    }
+
+    #[test]
+    fn ssh_config_diagnostics_detect_include_and_match() {
+        let path = std::env::temp_dir().join(now_id("proxygo-ssh-diagnostics"));
+        fs::write(
+            &path,
+            "Include ~/.ssh/conf.d/*\nMatch host *.example.com\nHost dev\n  HostName 192.0.2.10\n",
+        )
+        .expect("写入 SSH diagnostics 测试文件失败");
+        let warnings = ssh_config_warnings(&path).expect("读取 SSH diagnostics 失败");
+        fs::remove_file(path).ok();
+        assert!(warnings.iter().any(|warning| warning.contains("Include")));
+        assert!(warnings.iter().any(|warning| warning.contains("Match")));
+    }
+
+    #[test]
+    fn ssh_alias_parser_reads_included_files() {
+        let root = std::env::temp_dir().join(now_id("proxygo-ssh-include"));
+        let included_dir = root.join("conf.d");
+        fs::create_dir_all(&included_dir).expect("创建 SSH Include 测试目录失败");
+        fs::write(
+            root.join("config"),
+            "Include conf.d/*.conf\nHost main\n  HostName 192.0.2.1\n",
+        )
+        .expect("写入主 SSH config 测试文件失败");
+        fs::write(
+            included_dir.join("work.conf"),
+            "Host included\n  HostName 192.0.2.2\n",
+        )
+        .expect("写入 Include SSH config 测试文件失败");
+        let aliases = ssh_config_aliases(&root.join("config")).expect("解析 Include 失败");
+        fs::remove_dir_all(root).ok();
+        assert_eq!(aliases, ["included", "main"]);
+    }
+
+    #[test]
+    fn ssh_candidate_warns_about_multiple_identity_files() {
+        let path = std::env::temp_dir().join(now_id("proxygo-ssh-identities"));
+        fs::write(
+            &path,
+            "Host dev\n  HostName 192.0.2.10\n  User deploy\n  IdentityFile ~/.ssh/first\n  IdentityFile ~/.ssh/second\n",
+        )
+        .expect("写入 IdentityFile 测试配置失败");
+        let candidate = ssh_config_values(&path, "dev").expect("解析 IdentityFile 失败");
+        fs::remove_file(path).ok();
+        assert_eq!(candidate.identity_file.as_deref(), Some("~/.ssh/first"));
+        assert!(candidate
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("2 个 IdentityFile")));
+    }
+
+    #[test]
+    fn proxy_url_parser_supports_credentials_and_socks5h() {
+        let detected = parse_proxy_url("socks5h://user:secret@[::1]:1080", "test")
+            .expect("解析 SOCKS5 代理失败");
+        assert_eq!(detected.proxy.kind, ProxyKind::Socks5);
+        assert_eq!(detected.proxy.host, "::1");
+        assert_eq!(detected.proxy.port, 1080);
     }
 
     #[test]
