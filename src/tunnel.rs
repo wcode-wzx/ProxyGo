@@ -155,6 +155,10 @@ impl Tunnel {
         self.failed(error, now);
     }
 
+    pub fn forward_failed(&self) -> bool {
+        self.status == Status::Stopped && self.error.as_deref().is_some_and(forwarding_failure)
+    }
+
     pub fn retry_in(&self, now: Instant) -> Option<u64> {
         (self.status == Status::Reconnecting)
             .then(|| self.next_retry.saturating_duration_since(now).as_secs())
@@ -196,9 +200,12 @@ fn reconnect_delay(attempts: u32) -> u64 {
     (1u64 << attempts.min(6)).min(60)
 }
 
+fn forwarding_failure(error: &str) -> bool {
+    error.contains("remote port forwarding failed")
+}
+
 fn should_retry(error: &str) -> bool {
-    !error.contains("remote port forwarding failed")
-        && !error.contains("administratively prohibited")
+    !forwarding_failure(error) && !error.contains("administratively prohibited")
 }
 
 impl Drop for Tunnel {

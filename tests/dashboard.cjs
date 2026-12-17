@@ -25,9 +25,29 @@ test('SSH confirmation, recovery, and connection dashboard', async (t) => {
       },
       status: 'stopped', traffic: { streams: [], samples: [] },
     };
-    window.__TAURI__ = { core: { invoke: async command => {
+    window.autostart = false;
+    window.portChecks = 0;
+    window.__TAURI__ = { core: { invoke: async (command, args) => {
+      if (command === 'startup_settings') return {autostart: window.autostart, tray: true};
+      if (command === 'set_autostart') {
+        if (window.lockedStartup) throw '登录项不可写';
+        window.autostart = args.enabled;
+        return {autostart: window.autostart, tray: true};
+      }
+      if (command === 'check_remote_port') {
+        window.portChecks++;
+        const port = args.host.remote_port;
+        return {port, state: 'busy', suggestion: port + 1, verified: true};
+      }
+      if (command === 'save_host') {
+        window.fixture.host = structuredClone(args.host);
+        window.fixture.error = null;
+        window.fixture.forward_failed = false;
+        return;
+      }
       if (command === 'list_hosts') return [structuredClone(window.fixture)];
       if (command === 'start_tunnel') {
+        window.fixture.forward_failed = false;
         window.fixture.status = 'connecting';
         window.fixture.error = null;
       } else if (command === 'stop_tunnel') window.fixture.status = 'stopped';
@@ -48,7 +68,45 @@ test('SSH confirmation, recovery, and connection dashboard', async (t) => {
   }, changes);
   const text = selector => page.locator(selector).textContent();
 
+  await page.click('#open-startup');
+  assert.match(await text('#tray-status'), /后台继续运行/);
+  assert.match(await text('#startup-hosts'), /暂未选择/);
+  assert.ok(!await page.isChecked('#autostart'));
+  await page.click('label:has(#autostart)');
+  assert.ok(await page.isChecked('#autostart'));
+  await page.evaluate(() => { window.lockedStartup = true; });
+  await page.click('label:has(#autostart)');
+  await page.waitForSelector('#startup-error:visible');
+  assert.ok(await page.isChecked('#autostart'));
+  assert.match(await text('#startup-error'), /不可写/);
+  await page.click('#close-startup');
+  await page.click('[data-action="edit"]');
+  assert.ok(!await page.isChecked('#auto-connect'));
+  await page.click('label:has(#auto-connect)');
+  await page.click('#check-port');
+  await page.waitForSelector('#port-report:visible');
+  assert.match(await text('#port-report'), /18080.*占用.*18081/);
+  assert.equal(await page.inputValue('#remote-port'), '18080');
+  await page.fill('#remote-port', '19000');
+  assert.ok(await page.isHidden('#port-report'));
+  await page.click('#check-port');
+  await page.click('#port-report button');
+  assert.equal(await page.inputValue('#remote-port'), '19001');
+  assert.equal(await page.evaluate(() => window.fixture.host.remote_port), 18080);
+  await page.fill('#remote-port', '18080');
+  await page.click('#save-host');
+  await page.waitForFunction(() => window.fixture.host.auto_connect);
+  await page.click('#open-startup');
+  assert.match(await text('#startup-hosts'), /开发机/);
+  await page.click('#close-startup');
+  await page.click('[data-tab="operations"]');
+  await poll({status: 'stopped', error: 'remote port forwarding failed', forward_failed: true});
+  await page.waitForSelector('#tunnel-port-report button:visible');
+  await poll({});
+  assert.equal(await page.evaluate(() => window.portChecks), 3);
+  assert.match(await text('#tunnel-port-report'), /18081/);
   await page.click('[data-action="tunnel"]');
+  assert.ok(await page.isHidden('#tunnel-port-report'));
   assert.match(await text('#message-text'), /等待/);
   assert.ok(await page.isDisabled('[data-action="shell"]'));
   await poll({ status: 'stopped', error: '转发失败' });
@@ -95,6 +153,7 @@ test('SSH confirmation, recovery, and connection dashboard', async (t) => {
   assert.ok(await page.isVisible('#shell-usage'));
   assert.match(await text('#shell-usage'), /新终端.*自动加载 .*\.bashrc.*直接执行 pg/);
   assert.match(await text('#shell-usage'), /已有终端.*先执行一次 source ~\/\.bashrc/);
+  assert.ok(await page.isHidden('#copy-activate'));
   await page.evaluate(() => { window.shellConflict = true; });
   await page.click('#apply-shell');
   await page.waitForSelector('#confirm-dialog:visible');
@@ -115,6 +174,13 @@ test('SSH confirmation, recovery, and connection dashboard', async (t) => {
   assert.match(await text('.shell-usage'), /proxygo.*pg.*unproxygo.*upg/);
   assert.match(await text('.shell-usage'), /source ~\/.bashrc/);
   assert.ok(await page.isDisabled('#apply-shell'));
+  await page.click('#copy-activate');
+  assert.equal(await page.evaluate(() => window.copied), 'source ~/.bashrc && pg');
+  await poll({status: 'stopped', error: 'remote port forwarding failed', forward_failed: true});
+  assert.ok(await page.isDisabled('#copy-activate'));
+  assert.match(await text('#tunnel-port-report'), /先移除/);
+  assert.ok(await page.isHidden('#tunnel-port-report button'));
+  await poll({status: 'connected', error: null, forward_failed: false});
   await page.click('#remove-shell');
   await page.click('#confirm-action');
   await page.waitForSelector('#apply-shell:enabled');

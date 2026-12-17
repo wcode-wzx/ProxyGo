@@ -1,3 +1,5 @@
+mod desktop;
+mod ports;
 mod relay;
 mod tunnel;
 
@@ -132,6 +134,8 @@ struct HostConfig {
     docker_registry_mirrors: Vec<String>,
     local_proxy: LocalProxy,
     remote_port: u16,
+    #[serde(default)]
+    auto_connect: bool,
     #[serde(default = "default_auto_reconnect")]
     auto_reconnect: bool,
     #[serde(default)]
@@ -151,6 +155,7 @@ struct HostSummary {
     host: HostConfig,
     status: Status,
     retry_in: Option<u64>,
+    forward_failed: bool,
     error: Option<String>,
     connected_at: Option<u64>,
     disconnected_at: Option<u64>,
@@ -247,13 +252,30 @@ impl AppState {
         result
     }
 
-    fn monitor_tunnels(&self) {
+    fn restore_tunnels(&self) -> Result<(), String> {
+        let config = self.lock_config()?;
+        let mut tunnels = self.tunnels.lock().map_err(|_| "隧道锁已损坏")?;
+        for host in config.hosts.iter().filter(|host| host.auto_connect) {
+            // Keep failures visible on the host without blocking other profiles.
+            let _ = connect_host(&mut tunnels, host);
+        }
+        Ok(())
+    }
+
+    fn monitor_tunnels(&self) -> (usize, usize) {
+        let (mut connected, mut pending) = (0, 0);
         if let Ok(mut tunnels) = self.tunnels.lock() {
             let now = Instant::now();
             for tunnel in tunnels.values_mut() {
                 tunnel.tick(now);
+                match tunnel.status {
+                    Status::Connected => connected += 1,
+                    Status::Connecting | Status::Reconnecting => pending += 1,
+                    _ => {}
+                }
             }
         }
+        (connected, pending)
     }
 
     fn stop_all_tunnels(&self) {
@@ -1231,6 +1253,7 @@ fn list_hosts(state: State<'_, AppState>) -> Result<Vec<HostSummary>, String> {
             HostSummary {
                 status: tunnel.map_or(Status::NeverConnected, |item| item.status),
                 retry_in: tunnel.and_then(|item| item.retry_in(Instant::now())),
+                forward_failed: tunnel.is_some_and(Tunnel::forward_failed),
                 error: tunnel.and_then(|item| item.error.clone()),
                 connected_at: tunnel.and_then(|item| item.connected_at),
                 disconnected_at: tunnel.and_then(|item| item.disconnected_at),
@@ -1327,7 +1350,7 @@ fn import_batch(items: Vec<SshImportItem>, state: &AppState) -> Result<ImportRes
         return Err("请至少选择一台 SSH 主机".into());
     }
     let mut saved = state.lock_config()?;
-    let tunnels = state.tunnels.lock().map_err(|_| "隧道锁已损坏")?;
+    let mut tunnels = state.tunnels.lock().map_err(|_| "隧道锁已损坏")?;
     let mut config = saved.clone();
     let mut changed = HashSet::new();
     let mut imported = 0;
@@ -1369,12 +1392,14 @@ fn import_batch(items: Vec<SshImportItem>, state: &AppState) -> Result<ImportRes
             docker_registry_mirrors: Vec::new(),
             local_proxy: item.proxy,
             remote_port: item.remote_port,
+            auto_connect: false,
             auto_reconnect: true,
             applied_changes: Vec::new(),
             proxy_tests: default_proxy_tests(),
         };
         if let Some(old) = existing {
             host.name.clone_from(&old.name);
+            host.auto_connect = old.auto_connect;
             host.auto_reconnect = old.auto_reconnect;
             host.applied_changes.clone_from(&old.applied_changes);
             host.proxy_tests.clone_from(&old.proxy_tests);
@@ -1401,6 +1426,14 @@ fn import_batch(items: Vec<SshImportItem>, state: &AppState) -> Result<ImportRes
     }
     if imported > 0 {
         state.commit_config(&mut saved, config)?;
+        for host in saved.hosts.iter().filter(|h| changed.contains(&h.id)) {
+            if let Some(tunnel) = tunnels.get_mut(&host.id) {
+                if remote_config_changed(&tunnel.host, host) {
+                    tunnel.error = None;
+                }
+                tunnel.host.clone_from(host);
+            }
+        }
     }
     Ok(ImportResult { imported, skipped })
 }
@@ -1473,6 +1506,9 @@ fn save_host_config(mut host: HostConfig, state: &AppState) -> Result<(), String
             tunnel.status = Status::Stopped;
             tunnel.error = Some("自动重连已关闭".into());
         }
+        if remote_config_changed(&tunnel.host, &host) {
+            tunnel.error = None;
+        }
         tunnel.host = host;
     }
     Ok(())
@@ -1510,19 +1546,23 @@ fn start_tunnel(id: String, state: State<'_, AppState>) -> Result<(), String> {
         .hosts
         .iter()
         .find(|host| host.id == id)
-        .cloned()
         .ok_or("主机不存在")?;
-    validate_host(&host)?;
-    let mut tunnels = state
-        .tunnels
-        .lock()
-        .map_err(|_| "隧道锁已损坏".to_string())?;
-    drop(config);
+    let mut tunnels = state.tunnels.lock().map_err(|_| "隧道锁已损坏")?;
+    connect_host(&mut tunnels, host)
+}
+
+fn connect_host(tunnels: &mut HashMap<String, Tunnel>, host: &HostConfig) -> Result<(), String> {
     let tunnel = tunnels
-        .entry(id)
+        .entry(host.id.clone())
         .or_insert_with(|| Tunnel::new(host.clone()));
-    tunnel.host = host;
-    tunnel.start()
+    tunnel.host.clone_from(host);
+    let result = validate_host(host).and_then(|_| tunnel.start());
+    if let Err(error) = &result {
+        tunnel.status = Status::Stopped;
+        tunnel.error = Some(error.clone());
+        tunnel.last_error = Some(error.clone());
+    }
+    result
 }
 
 #[tauri::command]
@@ -1820,8 +1860,23 @@ fn remove_shell_with(
 
 fn main() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|arg| arg == "--autostart") {
+                desktop::show_main(app);
+            }
+        }))
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .arg("--autostart")
+                .build(),
+        )
         .manage(AppState::new(config_path()))
+        .setup(desktop::setup)
+        .on_window_event(desktop::on_window_event)
         .invoke_handler(tauri::generate_handler![
+            desktop::startup_settings,
+            desktop::set_autostart,
+            ports::check_remote_port,
             list_hosts,
             scan_ssh_config,
             detect_proxies,
@@ -1842,22 +1897,11 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .expect("启动 ProxyGo 失败");
-    let monitor = app.handle().clone();
-    std::thread::spawn(move || loop {
-        if !monitor
-            .state::<AppState>()
-            .monitor_running
-            .load(Ordering::Relaxed)
-        {
-            break;
-        }
-        monitor.state::<AppState>().monitor_tunnels();
-        std::thread::sleep(Duration::from_millis(500));
-    });
-    app.run(|app, event| {
-        if let tauri::RunEvent::Exit = event {
-            app.state::<AppState>().stop_all_tunnels();
-        }
+    app.run(|app, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { .. } => desktop::show_main(app),
+        tauri::RunEvent::Exit => app.state::<AppState>().stop_all_tunnels(),
+        _ => {}
     });
 }
 
@@ -1885,10 +1929,69 @@ mod tests {
                 port: 7890,
             },
             remote_port: 18080,
+            auto_connect: false,
             auto_reconnect: true,
             applied_changes: Vec::new(),
             proxy_tests: default_proxy_tests(),
         }
+    }
+
+    #[test]
+    fn startup_only_restores_opted_in_profiles_and_isolates_failures() {
+        let root = std::env::temp_dir().join(now_id("proxygo-startup"));
+        fs::create_dir_all(&root).unwrap();
+        let mut old = serde_json::to_value(host()).unwrap();
+        old.as_object_mut().unwrap().remove("auto_connect");
+        let mut opted_in = host();
+        opted_in.auto_connect = true;
+        opted_in.id = "auto".into();
+        // Invalid profiles must never run SSH, and should still show up as failed.
+        opted_in.port = 0;
+        let mut other = opted_in.clone();
+        other.id = "second".into();
+        fs::write(
+            root.join("config.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version":1, "hosts":[old, opted_in, other]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let state = AppState::new(root.join("config.json"));
+        state.restore_tunnels().unwrap();
+        assert_eq!(state.monitor_tunnels(), (0, 0));
+        {
+            let tunnels = state.tunnels.lock().unwrap();
+            assert_eq!(tunnels.len(), 2);
+            assert!(!tunnels.contains_key(&host().id));
+            for id in ["auto", "second"] {
+                assert_eq!(tunnels[id].status, Status::Stopped);
+                assert!(tunnels[id].error.as_ref().unwrap().contains("端口"));
+            }
+        }
+        state.stop_all_tunnels();
+        assert!(state.tunnels.lock().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn forwarding_conflict_clears_when_saved_port_changes() {
+        let root = std::env::temp_dir().join(now_id("proxygo-port-retry"));
+        let state = AppState::new(root.join("config.json"));
+        let mut profile = host();
+        save_host_config(profile.clone(), &state).unwrap();
+        let mut tunnel = Tunnel::new(profile.clone());
+        tunnel.error = Some("Error: remote port forwarding failed for listen port 18080".into());
+        assert!(tunnel.forward_failed());
+        state
+            .tunnels
+            .lock()
+            .unwrap()
+            .insert(profile.id.clone(), tunnel);
+        profile.remote_port = 18081;
+        save_host_config(profile.clone(), &state).unwrap();
+        assert!(!state.tunnels.lock().unwrap()[&profile.id].forward_failed());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2192,6 +2295,7 @@ mod tests {
             let mut cfg = state.lock_config().unwrap();
             let current = &mut cfg.hosts[0];
             current.name = "renamed".into();
+            current.auto_connect = true;
             current.auto_reconnect = false;
             first.candidate.existing_id = Some(current.id.clone());
             first.overwrite = true;
@@ -2210,6 +2314,8 @@ mod tests {
         let cfg: AppConfig =
             serde_json::from_slice(&fs::read(&state.config_path).unwrap()).unwrap();
         assert_eq!(cfg.hosts[0].name, "renamed");
+        assert!(cfg.hosts[0].auto_connect);
+        assert!(!cfg.hosts[1].auto_connect);
         assert!(!cfg.hosts[0].auto_reconnect);
         assert_eq!(cfg.hosts[0].remote_port, 18081);
         assert_eq!(cfg.hosts[1].remote_port, 18080);

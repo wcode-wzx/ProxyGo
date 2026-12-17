@@ -18,7 +18,9 @@
         <div id="empty" class="sidebar-empty"><div class="empty-icon">⌁</div><p>还没有主机</p><small>添加一台服务器开始使用</small></div>
         <button id="new-host" class="add-host"><span>＋</span>添加 SSH 主机</button>
         <button id="import-hosts" class="import-host"><span>⇩</span>从 SSH Config 导入</button>
-        <div class="sidebar-footer"><span class="version-dot"></span><span>ProxyGo 0.1 MVP</span><span>作者：wcode-wzx</span><a href="https://github.com/wcode-wzx/ProxyGo" target="_blank" rel="noreferrer">GitHub · wcode-wzx/ProxyGo</a></div>
+        <div class="sidebar-footer">
+          <button id="open-startup" class="startup-button" type="button"><span aria-hidden="true">⚙</span> 启动与后台</button>
+          <span><span class="version-dot"></span> ProxyGo 0.1 MVP</span><span>作者：wcode-wzx</span><a href="https://github.com/wcode-wzx/ProxyGo" target="_blank" rel="noreferrer">GitHub · wcode-wzx/ProxyGo</a></div>
       </aside>
 
       <main class="main-content">
@@ -46,9 +48,17 @@
               <input id="id" type="hidden" />
               <div id="tab-basic" class="tab-panel" data-panel="basic">
                 <div class="form-card"><div class="card-heading"><div class="card-icon blue">⌁</div><div><h2>SSH 连接</h2><p>服务器登录信息</p></div></div><div class="form-grid connection-grid"><label>显示名称<input id="name" required placeholder="例如：开发服务器" /></label><label>服务器地址<input id="host" required placeholder="server.example.com 或 192.168.1.10" /></label><label>用户名<input id="username" required placeholder="root" autocomplete="username" /></label><label>SSH 端口<input id="port" type="number" min="1" max="65535" value="22" required /></label><label class="wide">私钥路径 <span class="optional">可选，留空使用 SSH Agent</span><input id="identity-file" placeholder="~/.ssh/id_ed25519" /></label></div></div>
-                 <div class="form-card"><div class="card-heading"><div class="card-icon purple">◈</div><div><h2>本地代理</h2><p>选择要转发到远程的代理出口</p></div></div><div class="form-grid proxy-grid"><label>协议类型<select id="proxy-kind"><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select></label><label>代理地址<input id="proxy-host" value="127.0.0.1" required placeholder="127.0.0.1" /></label><label>代理端口<input id="proxy-port" type="number" min="1" max="65535" value="7890" required /></label><label>远程监听端口<input id="remote-port" type="number" min="1" max="65535" value="18080" required /></label></div><div class="route-preview"><span class="preview-label">转发路径</span><code id="route-preview">127.0.0.1:7890 <b>→ SSH →</b> 127.0.0.1:18080</code></div></div>
+                 <div class="form-card"><div class="card-heading"><div class="card-icon purple">◈</div><div><h2>本地代理</h2><p>选择要转发到远程的代理出口</p></div></div><div class="form-grid proxy-grid"><label>协议类型<select id="proxy-kind"><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select></label><label>代理地址<input id="proxy-host" value="127.0.0.1" required placeholder="127.0.0.1" /></label><label>代理端口<input id="proxy-port" type="number" min="1" max="65535" value="7890" required /></label><label>远程监听端口<input id="remote-port" type="number" min="1" max="65535" value="18080" required /></label></div><div class="route-preview"><span class="preview-label">转发路径</span><code id="route-preview">127.0.0.1:7890 <b>→ SSH →</b> 127.0.0.1:18080</code>
+                    <button id="check-port" type="button" class="port-link">检测远程端口</button>
+                  </div>
+                  <div class="port-report" id="port-report" role="status" hidden>
+                    <span></span><button class="port-link" type="button" hidden></button>
+                  </div>
+                </div>
                  <div class="form-card proxy-target-card"><div class="card-heading"><div class="card-icon green">◉</div><div><h2>代理测试目标</h2><p>操作页会通过远程代理测试这些地址并显示延迟</p></div></div><div id="proxy-test-editors"></div><button id="add-proxy-test" type="button" class="text-button small">＋ 添加测试目标</button></div>
-                <div class="form-card compact-card"><div class="card-heading"><div class="card-icon green">↻</div><div><h2>连接策略</h2><p>网络短暂中断时保持可用</p></div></div><label class="switch-row"><span><b>自动重连</b><small>断线后按 1 / 2 / 4 / 8 秒逐步重试，最长间隔 60 秒</small></span><input id="auto-reconnect" class="switch" type="checkbox" checked /><i></i></label></div>
+                <div class="form-card compact-card"><div class="card-heading"><div class="card-icon green">↻</div><div><h2>连接策略</h2><p>设置应用启动和网络中断时的行为</p></div></div>
+                  <label class="switch-row"><span><b>启动时自动连接</b><small>每次启动 ProxyGo 时开启这台主机的隧道，不修改远程 Shell</small></span><input id="auto-connect" class="switch" type="checkbox" /><i></i></label>
+                  <label class="switch-row"><span><b>自动重连</b><small>断线后按 1 / 2 / 4 / 8 秒逐步重试，最长间隔 60 秒</small></span><input id="auto-reconnect" class="switch" type="checkbox" checked /><i></i></label></div>
                 <details class="form-card advanced-options">
                   <summary>SSH 高级选项 <span>SSH config / ProxyJump</span></summary>
                   <div class="form-grid advanced-grid">
@@ -64,7 +74,9 @@
               <div class="form-footer"><span class="required-hint"><i></i> 修改配置后需要保存</span><div class="button-row"><button id="test-ssh" type="button" class="secondary-button">测试 SSH</button><button id="test-proxy" type="button" class="secondary-button">测试代理</button><button id="save-host" type="submit" class="primary-button">保存主机 <span>→</span></button></div></div>
             </form>
 
-            <section id="selected-actions" class="operations tab-panel" data-panel="operations" hidden><div class="operations-heading"><div><div class="eyebrow">OPERATIONS</div><h2>隧道与 Shell</h2></div><span id="shell-status" class="operation-state"></span></div><p id="dirty" class="dirty-notice" hidden>当前表单有未保存修改。请保存后再执行操作。</p><div class="operation-grid"><div class="operation-card tunnel-card"><div class="operation-card-top"><div class="operation-symbol blue-bg">⇄</div><div><h3>SSH 反向隧道</h3><p>把远程端口连接到本地代理</p></div></div><div class="operation-buttons"><button id="start" class="primary-button small">开启隧道</button><button id="stop" class="secondary-button small">停止</button></div><div class="operation-note">隧道仅绑定远程 <code>127.0.0.1</code>，不会暴露到公网</div></div><div class="operation-card shell-card">
+            <section id="selected-actions" class="operations tab-panel" data-panel="operations" hidden><div class="operations-heading"><div><div class="eyebrow">OPERATIONS</div><h2>隧道与 Shell</h2></div><span id="shell-status" class="operation-state"></span></div><p id="dirty" class="dirty-notice" hidden>当前表单有未保存修改。请保存后再执行操作。</p><div class="operation-grid"><div class="operation-card tunnel-card"><div class="operation-card-top"><div class="operation-symbol blue-bg">⇄</div><div><h3>SSH 反向隧道</h3><p>把远程端口连接到本地代理</p></div></div><div class="operation-buttons"><button id="start" class="primary-button small">开启隧道</button><button id="stop" class="secondary-button small">停止</button></div><div class="port-report" id="tunnel-port-report" role="status" hidden>
+                <span></span><button class="port-link" type="button" hidden></button>
+              </div><div class="operation-note">隧道仅绑定远程 <code>127.0.0.1</code>，不会暴露到公网</div></div><div class="operation-card shell-card">
               <div class="operation-card-top"><div class="operation-symbol green-bg">$</div><div>
                 <h3>Shell 环境</h3><p id="shell-description">安装 Bash 命令，按需开启当前终端代理</p>
               </div></div>
@@ -76,6 +88,7 @@
                 <div><strong>新终端</strong>自动加载 <code>.bashrc</code> 后，直接执行 <code>pg</code></div>
                 <div><strong>已有终端</strong>先执行一次 <code>source ~/.bashrc</code></div>
                 <div>开启 <code>proxygo</code> / <code>pg</code>　关闭 <code>unproxygo</code> / <code>upg</code></div>
+                <button type="button" id="copy-activate" class="text-copy" title="source ~/.bashrc &amp;&amp; pg" hidden>复制激活命令</button>
               </div>
             </div></div><div class="proxy-results-card"><div class="operations-heading"><div><div class="eyebrow">PROXY CHECK</div><h2>代理延迟测试</h2></div><button id="test-all-proxy" type="button" class="secondary-button small">测试全部</button></div><div id="proxy-test-results" class="proxy-test-results"></div></div></section>
            </section>
@@ -90,6 +103,21 @@
         </div>
       </main>
     </div>
+    <dialog id="startup-dialog" class="modal-card" aria-labelledby="startup-title">
+      <div class="modal-heading">
+        <div><div class="eyebrow">PROXYGO</div><h2 id="startup-title">启动与后台</h2></div>
+        <button class="toast-close" type="button" id="close-startup" aria-label="关闭设置">×</button>
+      </div>
+      <label class="switch-row">
+        <span><b>登录系统时启动 ProxyGo</b><small>登录后在后台运行，不自动打开主窗口</small></span>
+        <input id="autostart" class="switch" type="checkbox" disabled /><i></i>
+      </label>
+      <p id="startup-error" class="import-error" role="alert" hidden></p>
+      <section><h3>启动时自动连接</h3><p id="startup-hosts"></p>
+        <p>在主机的「配置 → 连接策略」中选择自动连接的隧道。</p>
+      </section>
+      <section><h3>关闭窗口后</h3><p id="tray-status"></p></section>
+    </dialog>
     <dialog id="confirm-dialog" class="modal-card" aria-labelledby="confirm-title" aria-describedby="confirm-detail">
       <form method="dialog">
         <h2 id="confirm-title"></h2>

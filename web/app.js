@@ -6,6 +6,7 @@ const proxyResults = new Map();
 const proxyInFlight = new Set();
 const startingTunnels = new Set();
 const shellInFlight = new Set();
+const portChecks = new Map();
 let refreshVersion = 0;
 let refreshError = '';
 let importCandidates = [];
@@ -104,16 +105,24 @@ function proxyEnvironment(host) {
   const endpoint = `${scheme}://127.0.0.1:${host.remote_port}`;
   return `export https_proxy=${endpoint} http_proxy=${endpoint} all_proxy=${endpoint}`;
 }
-async function copyProxyEnvironment(host) {
-  const text = proxyEnvironment(host);
+async function copyText(text, success) {
   try {
     await navigator.clipboard.writeText(text);
-    message('目标环境变量已复制');
   } catch {
     const input = document.createElement('textarea');
-    input.value = text; document.body.appendChild(input); input.select(); document.execCommand('copy'); input.remove();
-    message('目标环境变量已复制');
+    input.value = text;
+    document.body.appendChild(input);
+    input.select();
+    try {
+      if (!document.execCommand('copy')) throw Error();
+    } catch {
+      return message('无法写入剪贴板，请手动复制 ' + text, true);
+    } finally { input.remove(); }
   }
+  message(success);
+}
+function copyProxyEnvironment(host) {
+  return copyText(proxyEnvironment(host), '目标环境变量已复制');
 }
 function proxyTestRows() { return [...document.querySelectorAll('.proxy-test-editor')].map((row) => ({ id: row.dataset.id, name: row.querySelector('.proxy-test-name').value.trim(), icon: row.querySelector('.proxy-test-icon').value.trim(), url: row.querySelector('.proxy-test-url').value.trim() })); }
 function renderProxyTestEditors(tests) {
@@ -164,12 +173,13 @@ function emptyForm(tab = 'basic') {
   $('generate-docker').disabled = true;
   setTab(tab);
   updateRoutePreview();
+  renderPortCheck();
 }
 function edit(item, tab = 'basic') {
   const {host} = item;
   formDirty = false;
   $('docker-config').value = $('docker-daemon-config').value = '';
-  selectedId = host.id; $('id').value = host.id; $('name').value = host.name; $('host').value = host.host; $('username').value = host.username; $('port').value = host.port; $('remote-port').value = host.remote_port; $('auto-reconnect').checked = host.auto_reconnect; $('identity-file').value = host.identity_file || ''; $('ssh-config').value = host.ssh_config || ''; $('proxy-jump').value = host.proxy_jump || ''; $('docker-mirrors').value = (host.docker_registry_mirrors || []).join('\n');
+  selectedId = host.id; $('id').value = host.id; $('name').value = host.name; $('host').value = host.host; $('username').value = host.username; $('port').value = host.port; $('remote-port').value = host.remote_port; $('auto-connect').checked = !!host.auto_connect; $('auto-reconnect').checked = host.auto_reconnect; $('identity-file').value = host.identity_file || ''; $('ssh-config').value = host.ssh_config || ''; $('proxy-jump').value = host.proxy_jump || ''; $('docker-mirrors').value = (host.docker_registry_mirrors || []).join('\n');
   renderProxyTestEditors(host.proxy_tests || defaultProxyTests()); renderProxyTestResults(host.proxy_tests || defaultProxyTests());
   $('proxy-kind').value = host.local_proxy.kind; $('proxy-host').value = host.local_proxy.host; $('proxy-port').value = host.local_proxy.port; $('editor-title').textContent = host.name; $('editor-subtitle').textContent = `${host.username}@${host.host}:${host.port}`; $('delete').hidden = false;
   setTab(tab);
@@ -179,7 +189,7 @@ function edit(item, tab = 'basic') {
 function isLegacyShell(change) {
   return !!change && !change.pending && !change.owner_id;
 }
-function updateActions({host, status, error, traffic}) {
+function updateActions({host, status, error, traffic, forward_failed}) {
   const running = status === 'connected';
   const connecting = status === 'connecting';
   const reconnecting = status === 'reconnecting';
@@ -194,16 +204,19 @@ function updateActions({host, status, error, traffic}) {
   $('apply-shell').textContent = legacy ? '升级为命令模式' : '应用到 Shell';
   $('apply-shell').disabled = formDirty || !running || (!!applied && !legacy) || busy;
   $('shell-description').textContent = legacy ? '旧版会自动设置代理，升级后可手动启停'
-    : applied && !applied.pending ? '只影响当前终端，关闭代理会保留 SSH 隧道' : '安装 Bash 命令，按需开启当前终端代理';
+    : applied && !applied.pending ? '仅当前终端生效，关闭代理保留隧道' : '安装 Bash 命令，按需开启当前终端代理';
   $('shell-usage').hidden = legacy || !!applied?.pending;
   $('apply-shell').setAttribute('aria-describedby', $('shell-usage').hidden ? 'shell-description' : 'shell-usage');
+  $('copy-activate').hidden = !applied || legacy || !!applied.pending;
+  $('copy-activate').disabled = busy || !running || formDirty;
   $('remove-shell').disabled = !applied || busy;
   $('generate-docker').disabled = formDirty;
   const shellStatus = busy ? '正在处理 Shell 配置…' : applied?.pending ? 'Shell 结果待确认，请移除并恢复'
     : !applied ? 'Shell 未配置' : legacy ? '旧版 Shell 自动代理'
     : running ? 'Shell 命令已安装' : 'Shell 命令已安装，隧道未连接';
   const issue = running ? traffic?.error : error;
-  $('shell-status').textContent = issue ? `${shellStatus} · ${issue}` : shellStatus;
+  const issueLabel = forward_failed ? '远程端口转发失败' : issue;
+  $('shell-status').textContent = issueLabel ? `${shellStatus} · ${issueLabel}` : shellStatus;
   $('shell-status').title = issue || '';
   $('shell-status').classList.toggle('warning', !!issue || !!applied?.pending || legacy);
   const badge = $('connection-badge');
@@ -213,6 +226,7 @@ function updateActions({host, status, error, traffic}) {
   $('dirty').hidden = !formDirty;
   renderProxyTestResults(host.proxy_tests || defaultProxyTests());
   updateRoutePreview();
+  renderPortCheck();
 }
 function updateRoutePreview() { const proxyHost = value('proxy-host') || '127.0.0.1'; const proxyPort = value('proxy-port') || '7890'; const remotePort = value('remote-port') || '18080'; $('route-preview').innerHTML = `${escapeHtml(proxyHost)}:${escapeHtml(proxyPort)} <b>→ SSH →</b> 127.0.0.1:${escapeHtml(remotePort)}`; }
 function proxyEndpoint(host) { const scheme = host.local_proxy.kind === 'socks5' ? 'socks5' : host.local_proxy.kind; return `${scheme}://${host.local_proxy.host}:${host.local_proxy.port}`; }
@@ -353,6 +367,7 @@ async function changeTunnel(id, start) {
   try {
     await invoke(start ? 'start_tunnel' : 'stop_tunnel', { id });
     if (start) {
+      portChecks.delete(id);
       startingTunnels.add(id);
       message('正在等待 SSH 远程转发确认…', false, true);
     } else {
@@ -441,6 +456,11 @@ async function refresh() {
         || JSON.stringify(item.host) !== JSON.stringify(old.host);
     });
     hosts = next;
+    for (const item of hosts) {
+      const id = item.host.id;
+      if (tunnelActive(item)) portChecks.delete(id);
+      if (item.forward_failed && !portChecks.has(id)) checkPort(item.host, true);
+    }
     if (sidebarChanged) render();
     else if (activeTab === 'connections') renderConnections();
     $('last-refresh').textContent = `刚刚同步 · ${new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}`;
@@ -453,7 +473,117 @@ async function refresh() {
     refreshError = String(error);
   }
 }
-function formHost() { return { id: value('id'), name: value('name'), host: value('host'), port: Number(value('port')), username: value('username'), identity_file: value('identity-file') || null, ssh_config: value('ssh-config') || null, proxy_jump: value('proxy-jump') || null, docker_registry_mirrors: $('docker-mirrors').value.split('\n').map(item => item.trim()).filter(Boolean), remote_port: Number(value('remote-port')), auto_reconnect: $('auto-reconnect').checked, applied_changes: [], proxy_tests: proxyTestRows(), local_proxy: { kind: value('proxy-kind'), host: value('proxy-host'), port: Number(value('proxy-port')) } }; }
+function formHost() { return { id: value('id'), name: value('name'), host: value('host'), port: Number(value('port')), username: value('username'), identity_file: value('identity-file') || null, ssh_config: value('ssh-config') || null, proxy_jump: value('proxy-jump') || null, docker_registry_mirrors: $('docker-mirrors').value.split('\n').map(item => item.trim()).filter(Boolean), remote_port: Number(value('remote-port')), auto_connect: $('auto-connect').checked, auto_reconnect: $('auto-reconnect').checked, applied_changes: [], proxy_tests: proxyTestRows(), local_proxy: { kind: value('proxy-kind'), host: value('proxy-host'), port: Number(value('proxy-port')) } }; }
+function tunnelActive(item) {
+  return ['connected', 'connecting', 'reconnecting'].includes(item?.status);
+}
+function portKey(host) {
+  return JSON.stringify([host.id, host.host, host.username, host.port, host.remote_port,
+    host.ssh_config || '', host.identity_file || '', host.proxy_jump || '']);
+}
+function portDescription(check) {
+  if (check.pending) return '正在通过 SSH 检测远程端口…';
+  if (check.error) return '端口检测失败 · ' + check.error;
+  const {port, state, suggestion, verified} = check.result;
+  const reason = {
+    available: verified ? '可以绑定' : '未发现监听',
+    busy: '已被占用', denied: '没有绑定权限', reserved: '已由同一服务器的其他主机配置使用',
+  }[state];
+  let text = `远程端口 ${port} ${reason}。`;
+  if (suggestion) text += `建议使用 ${suggestion}。`;
+  if (check.automatic && state === 'available') text += '请检查 SSH 服务端的转发权限。';
+  if (!verified) text += '仅检查监听列表，结果供参考。';
+  return text;
+}
+function renderPortCheck() {
+  const item = hosts.find(entry => entry.host.id === selectedId);
+  const host = formHost();
+  const check = portChecks.get(host.id);
+  const active = tunnelActive(item);
+  const matches = !active && check?.key === portKey(host);
+  $('check-port').disabled = active || !!(matches && check.pending);
+  $('check-port').title = active ? '请先停止本机隧道，再检测端口' : '通过 SSH 检测远程 127.0.0.1 上的端口';
+  for (const id of ['port-report', 'tunnel-port-report']) {
+    const report = $(id);
+    report.hidden = !matches || (id === 'tunnel-port-report' && !item);
+    if (report.hidden) continue;
+    const suggested = check.result?.suggestion;
+    const protectedShell = item?.host.applied_changes.some(change => change.target === 'shell');
+    let text = portDescription(check);
+    if (suggested && protectedShell) text += '更换端口前请先移除并恢复 Shell 配置。';
+    setText(report.querySelector('span'), text);
+    report.classList.toggle('warning', !check.pending && (check.automatic || check.result?.state !== 'available'));
+    const button = report.querySelector('button');
+    button.hidden = !suggested || protectedShell;
+    if (!button.hidden) setText(button, id === 'port-report' ? `填入端口 ${suggested}` : `填入 ${suggested} 并查看配置`);
+  }
+}
+async function checkPort(host, automatic = false) {
+  const check = {key: portKey(host), automatic, pending: true};
+  portChecks.set(host.id, check);
+  if (value('id') === host.id) renderPortCheck();
+  try {
+    check.result = await invoke('check_remote_port', { host });
+  } catch (error) { check.error = String(error); }
+  check.pending = false;
+  if (portChecks.get(host.id) !== check) return;
+  if (value('id') === host.id) renderPortCheck();
+  if (automatic) message(`「${host.name}」${portDescription(check)}`, true);
+}
+$('check-port').onclick = () => checkPort(formHost());
+for (const button of document.querySelectorAll('.port-report button')) {
+  button.onclick = () => {
+    const host = formHost();
+    const check = portChecks.get(host.id);
+    if (check?.key !== portKey(host) || !check.result?.suggestion) return;
+    setTab('basic');
+    const field = $('remote-port');
+    field.value = check.result.suggestion;
+    field.dispatchEvent(new Event('input', {bubbles: true}));
+    field.focus();
+    message('已填入建议端口，请确认并保存主机后再启动隧道。');
+  };
+}
+function showStartupSettings(settings) {
+  $('autostart').checked = settings.autostart;
+  $('autostart').disabled = false;
+  $('tray-status').textContent = settings.tray
+    ? '隧道将在后台继续运行。从系统托盘或菜单栏打开 ProxyGo，或选择「退出并停止全部隧道」。'
+    : '系统托盘不可用。关闭窗口会退出应用并停止隧道。';
+}
+let startupVersion = 0;
+async function syncStartup(enabled) {
+  const version = ++startupVersion;
+  const toggle = $('autostart');
+  toggle.disabled = true;
+  $('startup-error').hidden = true;
+  try {
+    const settings = enabled === undefined ? await invoke('startup_settings')
+      : await invoke('set_autostart', { enabled });
+    if (version === startupVersion) showStartupSettings(settings);
+  } catch (error) {
+    if (version !== startupVersion) return;
+    if (enabled !== undefined) {
+      toggle.checked = !enabled;
+      toggle.disabled = false;
+    } else {
+      $('tray-status').textContent = '暂时无法获取托盘状态。';
+    }
+    $('startup-error').textContent = String(error);
+    $('startup-error').hidden = false;
+  }
+}
+$('open-startup').onclick = () => {
+  const names = hosts.filter(item => item.host.auto_connect).map(item => item.host.name);
+  $('startup-hosts').textContent = names.length ? names.join('、') : '暂未选择主机';
+  $('tray-status').textContent = '正在读取托盘状态…';
+  $('startup-dialog').showModal();
+  syncStartup();
+};
+$('autostart').onchange = () => syncStartup($('autostart').checked);
+$('close-startup').onclick = () => $('startup-dialog').close();
+$('copy-activate').onclick = () => copyText('source ~/.bashrc && pg', '激活命令已复制，请在远程 Bash 中粘贴执行。');
+
 function confirmAction(title, detail, action, destructive = true) {
   const dialog = $('confirm-dialog');
   $('confirm-title').textContent = title;
@@ -479,6 +609,7 @@ $('host-form').addEventListener('input', () => {
   $('docker-config').value = $('docker-daemon-config').value = '';
   const current = hosts.find(item => item.host.id === selectedId);
   if (current) updateActions(current);
+  else renderPortCheck();
   updateRoutePreview();
 });
 $('add-proxy-test').onclick = () => {
@@ -497,6 +628,7 @@ $('host-form').onsubmit = async (event) => {
   const host = formHost();
   try {
     await invoke('save_host', { host });
+    portChecks.delete(host.id);
     await refresh();
     const current = hosts.find(item => item.host.id === host.id);
     if (current && value('id') === host.id && JSON.stringify(host) === JSON.stringify(formHost())) edit(current, activeTab);
@@ -609,6 +741,7 @@ $('delete').onclick = async () => {
   $('delete').disabled = true;
   try {
     await invoke('delete_host', { id });
+    portChecks.delete(id);
     if (selectedId === id) {
       selectedId = null;
       formDirty = false;
