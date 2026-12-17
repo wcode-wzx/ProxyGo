@@ -2,6 +2,10 @@
 
 > 让远程服务器，安全使用你本机的代理。
 
+作者：**wcode-wzx** · GitHub：[wcode-wzx/ProxyGo](https://github.com/wcode-wzx/ProxyGo)
+
+远程仓库：`https://github.com/wcode-wzx/ProxyGo.git`
+
 还在为手动配置远程服务器的 `.bashrc` 代理而烦恼吗？每换一台主机，就要重新填写代理地址、端口和环境变量；端口改了，又要登录服务器修改配置；不小心覆盖了原有 `.bashrc`，还可能影响其他用户或脚本。代理是否真的可用，也经常只能登录服务器后手动执行 `curl` 才知道。
 
 ProxyGo 是一个 Rust + Tauri 2 桌面工具，把本机的 HTTP、HTTPS 或 SOCKS5 代理通过 SSH 反向隧道带到远程服务器。你只需要在界面中管理主机和隧道，ProxyGo 会处理远程端口、Shell 环境变量、代理连通性测试和 Docker 配置。
