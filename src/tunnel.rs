@@ -80,6 +80,7 @@ impl Tunnel {
         self.feedback = Default::default();
         self.child = Some(spawn(&self.host, relay.port, self.feedback.clone())?);
         self.relay = Some(relay);
+        self.traffic.reset_rates(Instant::now());
         self.status = Status::Connecting;
         self.next_retry = Instant::now() + Duration::from_secs(30);
         self.error = None;
@@ -130,7 +131,10 @@ impl Tunnel {
                 .error
                 .clone()
                 .unwrap_or_else(|| format!("SSH 隧道已断开（{status}）")),
-            Ok(None) if self.status == Status::Connected => return,
+            Ok(None) if self.status == Status::Connected => {
+                self.traffic.sample(now);
+                return;
+            }
             Ok(None) if self.feedback.lock().unwrap().ready => {
                 if self.disconnected_at.is_some() {
                     self.reconnect_count = self.reconnect_count.saturating_add(1);

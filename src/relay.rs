@@ -52,35 +52,53 @@ struct RateState {
 }
 
 impl Traffic {
-    pub fn snapshot(&self) -> Snapshot {
+    pub fn reset_rates(&self, now: Instant) {
+        *self.rates.lock().unwrap() = RateState {
+            at: Some(now),
+            up: self.up.load(Relaxed),
+            down: self.down.load(Relaxed),
+            samples: VecDeque::new(),
+        };
+        *self.error.lock().unwrap() = None;
+    }
+
+    // Sampling belongs to the tunnel monitor. Reading the dashboard is side-effect free.
+    pub fn sample(&self, now: Instant) {
+        let mut rates = self.rates.lock().unwrap();
+        let Some(at) = rates.at else { return };
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
         let up = self.up.load(Relaxed);
         let down = self.down.load(Relaxed);
-        let now = Instant::now();
-        let mut rates = self.rates.lock().unwrap();
-        let (up_rate, down_rate) = rates.at.map_or((0, 0), |at| {
-            let seconds = now.duration_since(at).as_secs_f64().max(0.001);
-            (
-                ((up.saturating_sub(rates.up) as f64) / seconds) as u64,
-                ((down.saturating_sub(rates.down) as f64) / seconds) as u64,
-            )
-        });
+        let rate = |bytes: u64| (bytes as f64 / elapsed.as_secs_f64()) as u64;
+        let sample = RateSample {
+            up: rate(up.saturating_sub(rates.up)),
+            down: rate(down.saturating_sub(rates.down)),
+        };
         rates.at = Some(now);
         rates.up = up;
         rates.down = down;
-        rates.samples.push_back(RateSample {
-            up: up_rate,
-            down: down_rate,
-        });
+        if elapsed >= Duration::from_secs(30) {
+            rates.samples.clear();
+        }
+        rates.samples.push_back(sample);
         if rates.samples.len() > 30 {
             rates.samples.pop_front();
         }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let rates = self.rates.lock().unwrap();
+        let latest = rates.samples.back();
         Snapshot {
-            up,
-            down,
+            up: self.up.load(Relaxed),
+            down: self.down.load(Relaxed),
             streams: self.streams.lock().unwrap().keys().copied().collect(),
             error: self.error.lock().unwrap().clone(),
-            up_rate,
-            down_rate,
+            up_rate: latest.map_or(0, |sample| sample.up),
+            down_rate: latest.map_or(0, |sample| sample.down),
             samples: rates.samples.iter().cloned().collect(),
         }
     }
@@ -240,7 +258,35 @@ mod tests {
         assert!(snapshot.error.is_none());
         assert_eq!(snapshot.up_rate, 0);
         assert_eq!(snapshot.down_rate, 0);
-        assert_eq!(snapshot.samples.len(), 1);
+        assert!(snapshot.samples.is_empty());
+    }
+
+    #[test]
+    fn snapshots_do_not_change_the_sampling_interval() {
+        let traffic = Traffic::default();
+        let now = Instant::now();
+        traffic.reset_rates(now);
+        traffic.up.store(150, Relaxed);
+        traffic.sample(now + Duration::from_millis(500));
+        for _ in 0..40 {
+            assert!(traffic.snapshot().samples.is_empty());
+        }
+        traffic.up.store(256, Relaxed);
+        traffic.down.store(512, Relaxed);
+        traffic.sample(now + Duration::from_secs(1));
+        for _ in 0..40 {
+            let snapshot = traffic.snapshot();
+            assert_eq!((snapshot.up_rate, snapshot.down_rate), (256, 512));
+            assert_eq!(snapshot.samples.len(), 1);
+        }
+        for tick in 2..=32 {
+            traffic.sample(now + Duration::from_secs(tick));
+        }
+        assert_eq!(traffic.snapshot().samples.len(), 30);
+        assert_eq!(traffic.snapshot().up_rate, 0);
+        traffic.reset_rates(now + Duration::from_secs(33));
+        assert!(traffic.snapshot().samples.is_empty());
+        assert_eq!(traffic.snapshot().up, 256);
     }
 
     #[test]
