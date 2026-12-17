@@ -12,10 +12,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Mutex,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tauri::{Manager, State};
 use tunnel::{Status, Tunnel};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -36,6 +37,8 @@ struct LocalProxy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppliedChange {
     operation_id: String,
+    #[serde(default)]
+    owner_id: Option<Uuid>,
     target: String,
     file: String,
     backup: String,
@@ -203,6 +206,20 @@ impl AppState {
             .map_err(|_| "配置锁已损坏".into())
     }
 
+    // Keep the installation identity separate from portable host configurations.
+    fn shell_owner(&self, previous: Option<&AppliedChange>) -> Result<Uuid, String> {
+        let path = self.config_path.with_file_name("device-id");
+        let id = load_device_id(&path)
+            .map_err(|err| format!("无法读取或创建设备标识 {}：{err}", path.display()))?;
+        if previous
+            .and_then(|c| c.owner_id)
+            .is_some_and(|owner| owner != id)
+        {
+            return Err("Shell 配置冲突：本地恢复记录属于其他设备。请在原设备上移除配置。".into());
+        }
+        Ok(id)
+    }
+
     fn commit_config(&self, saved: &mut AppConfig, next: AppConfig) -> Result<(), String> {
         self.save_config(&next)?;
         *saved = next;
@@ -254,12 +271,28 @@ fn config_path() -> PathBuf {
         .join("config.json")
 }
 
+fn load_device_id(path: &Path) -> std::io::Result<Uuid> {
+    if !path.try_exists()? {
+        let id = Uuid::new_v4();
+        let temp = path.with_extension(format!("{id}.tmp"));
+        // Publish a complete UUID without replacing one created by a concurrent process.
+        fs::write(&temp, id.to_string())?;
+        let result = fs::hard_link(&temp, path);
+        let _ = fs::remove_file(temp);
+        if let Err(error) = result {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+    }
+    fs::read_to_string(path)?
+        .trim()
+        .parse()
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
 fn now_id(prefix: &str) -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    format!("{prefix}-{millis}")
+    format!("{prefix}-{}", Uuid::new_v4())
 }
 
 fn imported_host_id(alias: &str) -> String {
@@ -1056,37 +1089,72 @@ fn docker_daemon_snippet(host: &HostConfig) -> String {
     format!("{{\n  \"registry-mirrors\": [\n{mirrors}\n  ]\n}}\n")
 }
 
-fn proxy_block(host: &HostConfig) -> String {
+fn legacy_proxy_block(host: &HostConfig) -> String {
     let value = shell_quote(&proxy_url(host));
     format!("# >>> proxygo:{} >>>\nexport HTTP_PROXY={value}\nexport HTTPS_PROXY={value}\nexport ALL_PROXY={value}\nexport http_proxy={value}\nexport https_proxy={value}\nexport all_proxy={value}\n# <<< proxygo:{} <<<", host.id, host.id)
 }
 
+fn proxy_block(host: &HostConfig, owner: Uuid) -> String {
+    let functions =
+        include_str!("proxy_functions.bash").replace("__PROXYGO_URL__", &proxy_url(host));
+    format!(
+        "# >>> proxygo:{id} >>>\n# proxygo-owner: {owner}\n{functions}# <<< proxygo:{id} <<<",
+        id = host.id
+    )
+}
+
 const SHELL_HELPERS: &str = include_str!("shell_helpers.sh");
+
+fn shell_setup(
+    host: &HostConfig,
+    operation_id: &str,
+    owner: Uuid,
+    previous: Option<&AppliedChange>,
+) -> String {
+    let legacy = previous.filter(|change| change.owner_id.is_none());
+    format!(
+        r#"{SHELL_HELPERS}
+operation={operation}
+owner={owner}
+marker=proxygo:{id}
+file="$HOME/.bashrc"
+legacy_operation={legacy_operation}
+legacy_hash={legacy_hash}
+legacy_block={legacy_block}
+lock_shell"#,
+        operation = shell_quote(operation_id),
+        id = host.id,
+        legacy_operation = shell_quote(legacy.map_or("", |change| &change.operation_id)),
+        legacy_hash = shell_quote(legacy.map_or("", |change| &change.after_hash)),
+        legacy_block = shell_quote(&legacy.map(|_| legacy_proxy_block(host)).unwrap_or_default()),
+    )
+}
 
 fn apply_shell_script(
     host: &HostConfig,
     operation_id: &str,
     previous_change: Option<&AppliedChange>,
+    owner: Uuid,
 ) -> String {
-    let marker = format!("proxygo:{}", host.id);
-    let block = proxy_block(host);
+    let setup = shell_setup(host, operation_id, owner, previous_change);
+    let block = proxy_block(host, owner);
     let backup_setup = match previous_change {
         Some(change) => format!(
             "backup={}\nbefore={}",
             shell_quote(&change.backup),
             shell_quote(&change.before_hash)
         ),
-        None => format!(
-            "backup=\"$HOME/.proxygo/backups/{operation_id}-bashrc\"\nif [ -e \"$file\" ]; then cp -p \"$file\" \"$backup\"; before=$(hash_file \"$file\"); else : > \"$backup\"; before=missing; fi"
-        ),
+        None => r#"backup="$HOME/.proxygo/backups/$operation-bashrc"
+before=$current
+if [ -e "$file" ]; then cp -p "$file" "$backup"; else : > "$backup"; fi"#
+            .into(),
     };
     format!(
-        r#"{SHELL_HELPERS}
-mkdir -p "$HOME/.proxygo/backups" "$HOME/.proxygo/operations"
-file="$HOME/.bashrc"
-marker={marker}
-{backup_setup}
+        r#"{setup}
+mode=apply
 strip_block
+mkdir -p "$HOME/.proxygo/backups" "$HOME/.proxygo/operations"
+{backup_setup}
 if [ -s "$tmp" ] && [ -n "$(tail -c 1 "$tmp")" ]; then printf '\n' >> "$tmp"; fi
 cat >> "$tmp" <<'PROXYGO_BLOCK'
 {block}
@@ -1094,30 +1162,26 @@ PROXYGO_BLOCK
 write_file
 after=$(hash_file "$file")
 cat > "$HOME/.proxygo/operations/{operation_id}.json" <<PROXYGO_STATE
-{{"version":1,"operation_id":"{operation_id}","target":"shell","file":"$HOME/.bashrc","backup":"$backup","before_hash":"$before","after_hash":"$after"}}
+{{"version":2,"operation_id":"{operation_id}","owner_id":"{owner}","target":"shell","file":"$HOME/.bashrc","backup":"$backup","before_hash":"$before","after_hash":"$after"}}
 PROXYGO_STATE
 printf '%s|%s|%s|%s\n' "$file" "$backup" "$before" "$after"
 "#,
     )
 }
 
-fn remove_shell_script(change: &AppliedChange, host: &HostConfig) -> String {
-    let marker = format!("proxygo:{}", host.id);
+fn remove_shell_script(change: &AppliedChange, host: &HostConfig, owner: Uuid) -> String {
+    let setup = shell_setup(host, &change.operation_id, owner, Some(change));
     // If the apply reply was lost, only remove the validated block. We have no
     // verified hash that would permit restoring a complete backup.
-    let (file, backup) = if change.pending {
-        (
-            "\"$HOME/.bashrc\"".into(),
-            format!("\"$HOME/.proxygo/backups/{}-bashrc\"", change.operation_id),
-        )
+    let backup = if change.pending {
+        "\"$HOME/.proxygo/backups/$operation-bashrc\"".into()
     } else {
-        (shell_quote(&change.file), shell_quote(&change.backup))
+        shell_quote(&change.backup)
     };
     format!(
-        r#"{SHELL_HELPERS}
-file={file}
+        r#"{setup}
+mode=remove
 backup={backup}
-marker={marker}
 strip_block
 if [ -n "$range" ]; then
   # A reapply can update the hash even when the user edited unrelated lines.
@@ -1133,13 +1197,11 @@ if [ -n "$range" ]; then
     write_file
   fi
 fi
-rm -f "$HOME/.proxygo/operations/{operation_id}.json"
+rm -f "$HOME/.proxygo/operations/$operation.json"
 printf '%s\n' removed
 "#,
         before = shell_quote(&change.before_hash),
         after = shell_quote(&change.after_hash),
-        marker = marker,
-        operation_id = change.operation_id
     )
 }
 
@@ -1626,6 +1688,11 @@ async fn apply_shell(id: String, app: tauri::AppHandle) -> Result<String, String
     .map_err(|error| error.to_string())?
 }
 
+fn rejected_shell_write<'a>(error: &'a str, operation: &str) -> Option<&'a str> {
+    let prefix = format!("proxygo-blocked:{operation}:");
+    error.lines().find_map(|line| line.strip_prefix(&prefix))
+}
+
 fn apply_shell_with(
     state: &AppState,
     id: &str,
@@ -1650,11 +1717,13 @@ fn apply_shell_with(
     if previous.is_some_and(|change| change.pending) {
         return Err("上次应用结果待确认，请先移除并恢复 Shell 配置".into());
     }
+    let owner = state.shell_owner(previous)?;
     let operation_id = now_id(&format!("{}-shell", host.id));
     // A lost reply or failed local write must not orphan a remote change.
     if previous.is_none() {
         operation.record(Some(AppliedChange {
             operation_id: operation_id.clone(),
+            owner_id: Some(owner),
             target: "shell".into(),
             file: String::new(),
             backup: String::new(),
@@ -1663,9 +1732,21 @@ fn apply_shell_with(
             pending: true,
         }))?;
     }
-    let script = apply_shell_script(&host, &operation_id, previous);
-    let output = execute(&host, &script)
-        .map_err(|error| format!("{error}。请检查远程配置，必要时执行「移除并恢复」"))?;
+    let script = apply_shell_script(&host, &operation_id, previous, owner);
+    let output = match execute(&host, &script) {
+        Ok(output) => output,
+        Err(error) => {
+            if let Some(reason) = rejected_shell_write(&error, &operation_id) {
+                if previous.is_none() {
+                    operation.record(None).map_err(|err| {
+                        format!("{reason} 远程文件未修改，但本地待确认记录清理失败：{err}")
+                    })?;
+                }
+                return Err(reason.into());
+            }
+            return Err(format!("{error}。请检查远程配置，必要时执行「移除并恢复」"));
+        }
+    };
     let parts: Vec<&str> = output
         .lines()
         .last()
@@ -1684,6 +1765,7 @@ fn apply_shell_with(
     }
     let change = AppliedChange {
         operation_id: operation_id.clone(),
+        owner_id: Some(owner),
         target: "shell".into(),
         file: parts[0].into(),
         backup: parts[1].into(),
@@ -1700,29 +1782,40 @@ fn apply_shell_with(
 #[tauri::command]
 async fn remove_shell(id: String, app: tauri::AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        let operation = ShellOperation::begin(&state, &id)?;
-        let host = get_host(&state, &id)?;
-        let change = host
-            .applied_changes
-            .iter()
-            .find(|item| item.target == "shell")
-            .ok_or("该主机没有 ProxyGo Shell 配置")?;
-        let result = run_ssh(
-            &host,
-            &["sh", "-s"],
-            Some(&remove_shell_script(change, &host)),
-        )?;
-        if result.lines().last() != Some("removed") {
-            return Err("未确认远程 Shell 配置已移除，已保留恢复记录".into());
-        }
-        operation.record(None).map_err(|error| {
-            format!("远程 Shell 已移除，但本地保存失败：{error}。请重试移除以更新记录")
-        })?;
-        Ok("已移除 Shell 代理，已保留外部修改".into())
+        remove_shell_with(&app.state::<AppState>(), &id, |host, script| {
+            run_ssh(host, &["sh", "-s"], Some(script))
+        })
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+fn remove_shell_with(
+    state: &AppState,
+    id: &str,
+    execute: impl FnOnce(&HostConfig, &str) -> Result<String, String>,
+) -> Result<String, String> {
+    let operation = ShellOperation::begin(state, id)?;
+    let host = get_host(state, id)?;
+    validate_host(&host)?;
+    let change = host
+        .applied_changes
+        .iter()
+        .find(|item| item.target == "shell")
+        .ok_or("该主机没有 ProxyGo Shell 配置")?;
+    let owner = state.shell_owner(Some(change))?;
+    let result = execute(&host, &remove_shell_script(change, &host, owner)).map_err(|err| {
+        rejected_shell_write(&err, &change.operation_id)
+            .unwrap_or(&err)
+            .to_owned()
+    })?;
+    if result.lines().last() != Some("removed") {
+        return Err("未确认远程 Shell 配置已移除，已保留恢复记录".into());
+    }
+    operation.record(None).map_err(|error| {
+        format!("远程 Shell 已移除，但本地保存失败：{error}。请重试移除以更新记录")
+    })?;
+    Ok("已移除 Shell 配置，已保留外部修改".into())
 }
 
 fn main() {
@@ -1770,6 +1863,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    const OWNER: Uuid = Uuid::from_u128(1);
     use super::*;
     use std::process::Stdio;
 
@@ -1799,10 +1893,10 @@ mod tests {
 
     #[test]
     fn shell_block_uses_remote_port_and_is_marked() {
-        let value = proxy_block(&host());
+        let value = proxy_block(&host(), OWNER);
         assert!(value.contains("proxygo:dev-1"));
         assert!(value.contains("socks5h://127.0.0.1:18080"));
-        assert!(apply_shell_script(&host(), "dev-1-shell-1", None)
+        assert!(apply_shell_script(&host(), "dev-1-shell-1", None, OWNER)
             .contains("operations/dev-1-shell-1.json"));
     }
 
@@ -1999,7 +2093,7 @@ mod tests {
         assert_eq!(change.operation_id, op);
         assert!(!change.pending);
         let operation = ShellOperation::begin(&state, id).unwrap();
-        let script = remove_shell_script(change, &saved);
+        let script = remove_shell_script(change, &saved, change.owner_id.unwrap());
         assert_eq!(run_script(&script, &root), "removed\n");
         let blocked = state
             .config_path
@@ -2055,7 +2149,10 @@ mod tests {
             let change = &saved.applied_changes[0];
             assert!(change.pending);
             assert!(delete_host_config(id, &restarted).is_err());
-            run_script(&remove_shell_script(change, &saved), &root);
+            run_script(
+                &remove_shell_script(change, &saved, change.owner_id.unwrap()),
+                &root,
+            );
             assert_eq!(
                 fs::read_to_string(root.join(".bashrc")).unwrap(),
                 "export KEEP=1\n"
@@ -2254,11 +2351,12 @@ mod tests {
     }
 
     fn apply_in(home: &Path, id: &str, previous: Option<&AppliedChange>) -> AppliedChange {
-        let output = run_script(&apply_shell_script(&host(), id, previous), home);
+        let output = run_script(&apply_shell_script(&host(), id, previous, OWNER), home);
         let fields: Vec<_> = output.trim().split('|').collect();
         assert_eq!(fields.len(), 4);
         AppliedChange {
             operation_id: id.into(),
+            owner_id: Some(OWNER),
             target: "shell".into(),
             file: fields[0].into(),
             backup: fields[1].into(),
@@ -2266,6 +2364,234 @@ mod tests {
             after_hash: fields[3].into(),
             pending: false,
         }
+    }
+
+    fn run_remote(script: &str, home: &Path) -> Result<String, String> {
+        run_piped_command(
+            Command::new("sh").arg("-s").env("HOME", home),
+            Some(script),
+            Duration::from_secs(5),
+        )
+    }
+
+    fn connected_state(directory: &Path, host: &HostConfig) -> AppState {
+        let state = AppState::new(directory.join("config.json"));
+        save_host_config(host.clone(), &state).unwrap();
+        let mut tunnel = Tunnel::new(host.clone());
+        tunnel.status = Status::Connected;
+        state
+            .tunnels
+            .lock()
+            .unwrap()
+            .insert(host.id.clone(), tunnel);
+        state
+    }
+
+    #[test]
+    fn bash_commands_are_opt_in_idempotent_and_restore_the_terminal() {
+        let home = std::env::temp_dir().join(now_id("proxygo-bash"));
+        fs::create_dir(&home).unwrap();
+        apply_in(&home, "install", None);
+        let output = Command::new("bash")
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/bin:/usr/bin")
+            .args(["--noprofile", "--norc", "-euc", r#"
+                export HTTP_PROXY='keep $value ; "quotes"' https_proxy=''
+                http_proxy=local
+                source "$HOME/.bashrc"
+                for cmd in proxygo unproxygo pg upg; do [[ $(type -t "$cmd") == function ]] || exit 10; done
+                original() {
+                  [[ $HTTP_PROXY == 'keep $value ; "quotes"' && $http_proxy == local ]] || exit 11
+                  [[ $https_proxy == '' && -z ${ALL_PROXY+x} && -z ${all_proxy+x} && -z ${HTTPS_PROXY+x} ]] || exit 12
+                  if env | grep -q '^http_proxy='; then exit 13; fi
+                  env | grep -q '^https_proxy=$' || exit 14
+                }
+                original
+                upg
+                original
+                pg
+                source "$HOME/.bashrc"
+                proxygo
+                for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy; do
+                  [[ $(printenv "$name") == socks5h://127.0.0.1:18080 ]] || exit 15
+                done
+                upg
+                original
+                proxygo
+                [[ $HTTP_PROXY == socks5h://127.0.0.1:18080 ]] || exit 15
+                unproxygo
+                unproxygo
+                original
+                (pg; [[ $HTTP_PROXY == socks5h://127.0.0.1:18080 ]] || exit 15)
+                original
+                shopt -s expand_aliases
+                alias pg='echo prior'
+                source "$HOME/.bashrc"
+                [[ $(pg) == prior ]] || exit 16
+            "#])
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn shell_refuses_other_devices_and_stale_removals_even_with_identical_aliases() {
+        let home = std::env::temp_dir().join(now_id("proxygo-owners"));
+        let original = host();
+        let a = connected_state(&home.join("a"), &original);
+        let b = connected_state(&home.join("b"), &original);
+        let id = &original.id;
+        let run = |_: &HostConfig, script: &str| run_remote(script, &home);
+        let operation = apply_shell_with(&a, id, run).unwrap();
+        let change = get_host(&a, id).unwrap().applied_changes.pop().unwrap();
+        let owner = change.owner_id.unwrap();
+        assert_eq!(
+            AppState::new(a.config_path.clone())
+                .shell_owner(None)
+                .unwrap(),
+            owner
+        );
+        assert_ne!(b.shell_owner(None).unwrap(), owner);
+        let file = home.join(".bashrc");
+        let installed = fs::read_to_string(&file).unwrap();
+        assert!(installed.contains(&format!("# proxygo-owner: {owner}")));
+        for other in [
+            original.clone(),
+            HostConfig {
+                id: "different".into(),
+                ..original.clone()
+            },
+        ] {
+            let state = connected_state(&home.join("b"), &other);
+            let error = apply_shell_with(&state, &other.id, run).unwrap_err();
+            assert!(error.contains("其他设备"), "{error}");
+            assert!(get_host(&state, &other.id)
+                .unwrap()
+                .applied_changes
+                .is_empty());
+            assert_eq!(fs::read_to_string(&file).unwrap(), installed);
+        }
+        assert_eq!(
+            fs::read_dir(home.join(".proxygo/backups")).unwrap().count(),
+            1
+        );
+        assert_eq!(
+            fs::read_dir(home.join(".proxygo/operations"))
+                .unwrap()
+                .count(),
+            1
+        );
+
+        // Copying config.json is not enough to claim the original device's identity.
+        fs::copy(&a.config_path, &b.config_path).unwrap();
+        let copied = AppState::new(b.config_path);
+        assert!(
+            remove_shell_with(&copied, id, |_, _| panic!("must not run SSH"))
+                .unwrap_err()
+                .contains("其他设备")
+        );
+
+        let replaced = installed.replace(&owner.to_string(), &Uuid::new_v4().to_string());
+        fs::write(&file, &replaced).unwrap();
+        assert!(remove_shell_with(&a, id, run)
+            .unwrap_err()
+            .contains("其他设备"));
+        assert_eq!(
+            get_host(&a, id).unwrap().applied_changes[0].operation_id,
+            operation
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), replaced);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn shell_lock_and_existing_commands_prevent_writes_without_leaving_pending_state() {
+        let home = std::env::temp_dir().join(now_id("proxygo-refused"));
+        let state = connected_state(&home, &host());
+        let id = host().id;
+        let file = home.join(".bashrc");
+        let lock = home.join(".proxygo/shell.lock");
+        fs::create_dir_all(&lock).unwrap();
+        let apply = || apply_shell_with(&state, &id, |_, script| run_remote(script, &home));
+        assert!(apply().unwrap_err().contains("锁"));
+        assert!(lock.is_dir());
+        assert!(!file.exists());
+        fs::remove_dir(&lock).unwrap();
+        for existing in [
+            "alias pg='something'",
+            "  upg () { :; }",
+            "function proxygo { :; }",
+        ] {
+            fs::write(&file, existing).unwrap();
+            assert!(apply().unwrap_err().contains("同名"));
+            assert_eq!(fs::read_to_string(&file).unwrap(), existing);
+            assert!(!lock.exists());
+            assert!(get_host(&state, &id).unwrap().applied_changes.is_empty());
+        }
+        assert!(!home.join(".proxygo/backups").exists());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn shell_only_upgrades_a_recognized_legacy_installation() {
+        let home = std::env::temp_dir().join(now_id("proxygo-legacy"));
+        let state = connected_state(&home, &host());
+        let id = host().id;
+        let file = home.join(".bashrc");
+        let legacy = format!("{}\n", legacy_proxy_block(&host()));
+        fs::write(&file, &legacy).unwrap();
+        let run = |_: &HostConfig, script: &str| run_remote(script, &home);
+        let apply = || apply_shell_with(&state, &id, run);
+        assert!(apply().unwrap_err().contains("归属"));
+        assert!(get_host(&state, &id).unwrap().applied_changes.is_empty());
+        let backup = home.join(".proxygo/backups/old-bashrc");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(&backup, "").unwrap();
+        let old: AppliedChange = serde_json::from_value(serde_json::json!({
+            "operation_id":"old", "target":"shell", "file":file, "backup":backup,
+            "before_hash":"missing", "after_hash":"previous"
+        }))
+        .unwrap();
+        ShellOperation::begin(&state, &id)
+            .unwrap()
+            .record(Some(old))
+            .unwrap();
+        assert!(apply().unwrap_err().contains("归属"));
+        let record = home.join(".proxygo/operations/old.json");
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let metadata =
+            r#"{"version":1,"operation_id":"old","target":"shell","after_hash":"previous"}"#;
+        fs::write(&record, metadata.replace("previous", "unrelated")).unwrap();
+        assert!(apply().unwrap_err().contains("归属"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), legacy);
+        fs::write(&record, metadata).unwrap();
+        fs::write(&file, legacy.replace("18080", "12345")).unwrap();
+        assert!(apply().unwrap_err().contains("归属"));
+        assert!(remove_shell_with(&state, &id, run)
+            .unwrap_err()
+            .contains("归属"));
+        assert!(record.exists());
+        fs::write(&file, &legacy).unwrap();
+        apply().unwrap();
+        let upgraded = get_host(&state, &id)
+            .unwrap()
+            .applied_changes
+            .pop()
+            .unwrap();
+        assert_eq!(upgraded.owner_id, Some(state.shell_owner(None).unwrap()));
+        assert_eq!(Path::new(&upgraded.backup), backup);
+        let contents = fs::read_to_string(&file).unwrap();
+        assert!(contents.contains("proxygo()"));
+        assert!(!contents.contains("export HTTP_PROXY="));
+        remove_shell_with(&state, &id, run).unwrap();
+        assert!(!file.exists());
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
@@ -2287,8 +2613,8 @@ mod tests {
             let contents = format!("export BEFORE=1\n{block}\nexport KEEP=1");
             fs::write(&file, &contents).unwrap();
             for script in [
-                apply_shell_script(&host(), "second", Some(&change)),
-                remove_shell_script(&change, &host()),
+                apply_shell_script(&host(), "second", Some(&change), OWNER),
+                remove_shell_script(&change, &host(), OWNER),
             ] {
                 let output = script_output(&script, &home);
                 assert!(!output.status.success());
@@ -2306,13 +2632,31 @@ mod tests {
         fs::create_dir(&home).unwrap();
         let file = home.join(".bashrc");
         let change = apply_in(&home, "missing", None);
-        run_script(&remove_shell_script(&change, &host()), &home);
+        run_script(&remove_shell_script(&change, &host(), OWNER), &home);
         assert!(!file.exists());
-        let original = "# 我的配置\n# >>> proxygo:other >>>\nexport OTHER=1\n# <<< proxygo:other <<<\nexport LANG=C";
+        let original = "# 我的配置\nexport OTHER=1\nexport LANG=C";
         fs::write(&file, original).unwrap();
         let change = apply_in(&home, "existing", None);
-        run_script(&remove_shell_script(&change, &host()), &home);
+        run_script(&remove_shell_script(&change, &host(), OWNER), &home);
         assert_eq!(fs::read_to_string(file).unwrap(), original);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn shell_removal_preserves_another_hosts_block_added_later() {
+        let home = std::env::temp_dir().join(now_id("proxygo-neighbor"));
+        fs::create_dir(&home).unwrap();
+        let change = apply_in(&home, "ours", None);
+        let file = home.join(".bashrc");
+        let other =
+            "# >>> proxygo:other >>>\nexport OTHER=1\n# <<< proxygo:other <<<\nexport LANG=C";
+        let contents = fs::read_to_string(&file).unwrap() + other;
+        fs::write(&file, &contents).unwrap();
+        let apply = apply_shell_script(&host(), "again", Some(&change), OWNER);
+        assert!(run_remote(&apply, &home).unwrap_err().contains("其他主机"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), contents);
+        run_script(&remove_shell_script(&change, &host(), OWNER), &home);
+        assert_eq!(fs::read_to_string(file).unwrap(), other);
         fs::remove_dir_all(home).unwrap();
     }
 
@@ -2342,7 +2686,7 @@ mod tests {
             if !before_reapply {
                 append();
             }
-            run_script(&remove_shell_script(&second, &host()), &home);
+            run_script(&remove_shell_script(&second, &host(), OWNER), &home);
             assert_eq!(
                 fs::read_to_string(&file).unwrap(),
                 format!("{original}export USER_EDIT=1\n")

@@ -176,6 +176,9 @@ function edit(item, tab = 'basic') {
   updateActions(item);
   document.querySelectorAll('.host-item').forEach((item) => item.classList.toggle('selected', item.dataset.id === host.id));
 }
+function isLegacyShell(change) {
+  return !!change && !change.pending && !change.owner_id;
+}
 function updateActions({host, status, error, traffic}) {
   const running = status === 'connected';
   const connecting = status === 'connecting';
@@ -187,15 +190,22 @@ function updateActions({host, status, error, traffic}) {
   $('test-proxy').disabled = formDirty || !running || (firstProxyTest && proxyInFlight.has(`${selectedId}:${firstProxyTest}`));
   $('start').disabled = formDirty || running || connecting || reconnecting;
   $('stop').disabled = !running && !connecting && !reconnecting;
-  $('apply-shell').disabled = formDirty || !running || !!applied || busy;
+  const legacy = isLegacyShell(applied);
+  $('apply-shell').textContent = legacy ? '升级为命令模式' : '应用到 Shell';
+  $('apply-shell').disabled = formDirty || !running || (!!applied && !legacy) || busy;
+  $('shell-description').textContent = legacy ? '旧版会自动设置代理，升级后可手动启停'
+    : applied && !applied.pending ? '只影响当前终端，关闭代理会保留 SSH 隧道' : '安装 Bash 命令，按需开启当前终端代理';
+  $('shell-usage').hidden = legacy || !!applied?.pending;
+  $('apply-shell').setAttribute('aria-describedby', $('shell-usage').hidden ? 'shell-description' : 'shell-usage');
   $('remove-shell').disabled = !applied || busy;
   $('generate-docker').disabled = formDirty;
   const shellStatus = busy ? '正在处理 Shell 配置…' : applied?.pending ? 'Shell 结果待确认，请移除并恢复'
-    : !applied ? 'Shell 未配置' : running ? 'Shell 已配置' : 'Shell 已配置，隧道未连接';
+    : !applied ? 'Shell 未配置' : legacy ? '旧版 Shell 自动代理'
+    : running ? 'Shell 命令已安装' : 'Shell 命令已安装，隧道未连接';
   const issue = running ? traffic?.error : error;
   $('shell-status').textContent = issue ? `${shellStatus} · ${issue}` : shellStatus;
   $('shell-status').title = issue || '';
-  $('shell-status').classList.toggle('warning', !!issue || !!applied?.pending);
+  $('shell-status').classList.toggle('warning', !!issue || !!applied?.pending || legacy);
   const badge = $('connection-badge');
   badge.className = `status-badge ${status}`;
   badge.title = error || '';
@@ -319,8 +329,9 @@ function render() {
     const tunnelTip = tunnelRunning ? '停止 SSH 隧道' : '开启 SSH 隧道';
     const applied = item.host.applied_changes.find(change => change.target === 'shell');
     const busy = shellInFlight.has(item.host.id);
-    const shellTip = applied ? '移除 Shell 代理' : '应用 Shell 代理';
-    const shellLabel = busy ? ' · Shell 处理中' : applied?.pending ? ' · Shell 待确认' : applied ? ' · Shell 已配置' : '';
+    const shellTip = applied ? '移除 Shell 配置' : '安装 Shell 代理命令';
+    const shellLabel = busy ? ' · Shell 处理中' : applied?.pending ? ' · Shell 待确认'
+      : isLegacyShell(applied) ? ' · 旧版 Shell' : applied ? ' · 命令已安装' : '';
     card.innerHTML = `<button class="host-summary" type="button"><strong>${escapeHtml(item.host.name)}</strong><span>${escapeHtml(item.host.username)}@${escapeHtml(item.host.host)}</span><em class="${item.status === 'connected' ? 'online' : ''}">${state}${shellLabel}</em></button><div class="host-quick-actions"><button type="button" data-action="tunnel" data-tooltip="${tunnelTip}" aria-label="${tunnelTip}" title="${tunnelTip}">${tunnelRunning ? '■' : '▶'}</button><button type="button" data-action="ssh" data-tooltip="测试 SSH 连接" aria-label="测试 SSH 连接" title="测试 SSH 连接">SSH</button><button type="button" data-action="proxy" data-tooltip="打开代理延迟测试" aria-label="打开代理延迟测试" title="打开代理延迟测试">⇄</button><button type="button" data-action="shell" ${busy || (!applied && item.status !== 'connected') ? 'disabled' : ''} data-tooltip="${shellTip}" aria-label="${shellTip}" title="${shellTip}">$</button><button type="button" data-action="env" data-tooltip="复制目标环境变量" aria-label="复制目标环境变量" title="复制目标环境变量">⧉</button><button type="button" data-action="docker" data-tooltip="Docker 配置" aria-label="Docker 配置" title="Docker 配置">▣</button><button type="button" data-action="edit" data-tooltip="编辑主机配置" aria-label="编辑主机配置" title="编辑主机配置">⚙</button></div>`;
     card.onclick = async (event) => {
       const action = event.target.closest('[data-action]')?.dataset.action;
@@ -374,13 +385,26 @@ async function changeShell(id, apply) {
   if (apply && (item.status !== 'connected' || (id === selectedId && formDirty))) {
     return message('请先保存配置并等待 SSH 隧道连接成功', true);
   }
+  const applied = item.host.applied_changes.find(change => change.target === 'shell');
+  const upgrade = apply && isLegacyShell(applied);
+  if (upgrade && !await confirmAction('升级为命令模式？',
+    '将核对原操作记录，并把旧版自动代理替换为 Bash 函数。已有终端会保留旧的代理变量，升级后请重新登录服务器。', '确认升级', false)) return;
+  if (!apply && !await confirmAction(`移除「${item.host.name}」的 Shell 配置？`,
+    '将检查配置归属并保留外部修改。已打开的终端不受影响。', '移除并恢复')) return;
   shellInFlight.add(id);
   render();
   if (id === selectedId) updateActions(item);
   try {
     const result = await invoke(apply ? 'apply_shell' : 'remove_shell', { id });
-    message(apply ? 'Shell 代理配置已应用' : result);
-  } catch (error) { message(String(error), true); }
+    message(upgrade ? '已升级。请重新登录服务器，再用 pg 开启代理，upg 关闭。'
+      : apply ? '命令已安装。新终端直接用 pg 开启、upg 关闭。已有终端请先执行一次 source ~/.bashrc。' : result);
+  } catch (error) {
+    const detail = String(error);
+    if (detail.startsWith('Shell 配置冲突：') && !$('confirm-dialog').open) {
+      confirmAction(`「${item.host.name}」的 Shell 配置冲突`, detail.slice('Shell 配置冲突：'.length),
+        '复制环境变量', false).then(copy => { if (copy) return copyProxyEnvironment(item.host); });
+    } else message(detail, true);
+  }
   finally {
     shellInFlight.delete(id);
     await refresh();
@@ -396,7 +420,6 @@ async function quickAction(item, action) {
   if (action === 'tunnel') return changeTunnel(id, !['connected', 'connecting', 'reconnecting'].includes(item.status));
   if (action === 'shell') {
     const applied = item.host.applied_changes.some(change => change.target === 'shell');
-    if (applied && !await confirmAction(`移除「${item.host.name}」的 Shell 代理？`, '将检查远程文件并保留外部修改。', '移除并恢复')) return;
     return changeShell(id, !applied);
   }
   if (action === 'ssh') {
@@ -431,11 +454,12 @@ async function refresh() {
   }
 }
 function formHost() { return { id: value('id'), name: value('name'), host: value('host'), port: Number(value('port')), username: value('username'), identity_file: value('identity-file') || null, ssh_config: value('ssh-config') || null, proxy_jump: value('proxy-jump') || null, docker_registry_mirrors: $('docker-mirrors').value.split('\n').map(item => item.trim()).filter(Boolean), remote_port: Number(value('remote-port')), auto_reconnect: $('auto-reconnect').checked, applied_changes: [], proxy_tests: proxyTestRows(), local_proxy: { kind: value('proxy-kind'), host: value('proxy-host'), port: Number(value('proxy-port')) } }; }
-function confirmAction(title, detail, action) {
+function confirmAction(title, detail, action, destructive = true) {
   const dialog = $('confirm-dialog');
   $('confirm-title').textContent = title;
   $('confirm-detail').textContent = detail;
   $('confirm-action').textContent = action;
+  $('confirm-action').className = destructive ? 'delete-button' : 'primary-button small';
   dialog.returnValue = '';
   dialog.showModal();
   return new Promise(resolve => {

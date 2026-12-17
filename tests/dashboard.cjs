@@ -15,6 +15,7 @@ test('SSH confirmation, recovery, and connection dashboard', async (t) => {
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => {
     window.setInterval = () => 0; // Drive each poll explicitly.
+    Object.defineProperty(navigator, 'clipboard', {value: {writeText: async text => { window.copied = text; }}});
     window.fixture = {
       host: {
         id: 'dev', name: '开发机', host: '127.0.0.1', username: 'dev', port: 22,
@@ -30,6 +31,13 @@ test('SSH confirmation, recovery, and connection dashboard', async (t) => {
         window.fixture.status = 'connecting';
         window.fixture.error = null;
       } else if (command === 'stop_tunnel') window.fixture.status = 'stopped';
+      else if (command === 'apply_shell') {
+        if (window.shellConflict) throw 'Shell 配置冲突：其他设备已为此账号配置代理。';
+        window.fixture.host.applied_changes = [{target: 'shell', owner_id: 'device'}];
+      } else if (command === 'remove_shell') {
+        window.fixture.host.applied_changes = [];
+        return '已移除 Shell 配置';
+      }
       else throw Error('unexpected command ' + command);
     } } };
   });
@@ -84,9 +92,49 @@ test('SSH confirmation, recovery, and connection dashboard', async (t) => {
   assert.equal(await page.inputValue('#name'), '开发机');
   assert.ok(await page.isEnabled('#generate-docker'));
   await page.click('[data-tab="operations"]');
+  assert.ok(await page.isVisible('#shell-usage'));
+  assert.match(await text('#shell-usage'), /新终端.*自动加载 .*\.bashrc.*直接执行 pg/);
+  assert.match(await text('#shell-usage'), /已有终端.*先执行一次 source ~\/\.bashrc/);
+  await page.evaluate(() => { window.shellConflict = true; });
+  await page.click('#apply-shell');
+  await page.waitForSelector('#confirm-dialog:visible');
+  assert.match(await text('#confirm-title'), /配置冲突/);
+  assert.match(await text('#confirm-detail'), /其他设备/);
+  assert.equal(await text('#confirm-action'), '复制环境变量');
+  await page.click('#confirm-action');
+  await page.waitForFunction(() => window.copied?.includes('socks5h://127.0.0.1:18080'));
+  assert.ok(await page.isEnabled('#apply-shell'));
+  assert.ok(await page.isDisabled('#remove-shell'));
+
+  await page.evaluate(() => { window.shellConflict = false; });
+  await page.click('#apply-shell');
+  await page.waitForSelector('#remove-shell:enabled');
+  assert.match(await text('#shell-status'), /命令已安装/);
+  assert.match(await text('#message-text'), /新终端.*pg.*upg.*已有终端.*一次 source ~\/\.bashrc/);
+  assert.ok(await page.isVisible('#shell-usage'));
+  assert.match(await text('.shell-usage'), /proxygo.*pg.*unproxygo.*upg/);
+  assert.match(await text('.shell-usage'), /source ~\/.bashrc/);
+  assert.ok(await page.isDisabled('#apply-shell'));
+  await page.click('#remove-shell');
+  await page.click('#confirm-action');
+  await page.waitForSelector('#apply-shell:enabled');
+  await page.evaluate(() => { window.fixture.host.applied_changes = [{target: 'shell'}]; });
+  await poll({ status: 'connected' });
+  assert.match(await text('#apply-shell'), /升级/);
+  assert.ok(await page.isHidden('#shell-usage'));
+  await page.click('#apply-shell');
+  assert.match(await text('#confirm-detail'), /旧版自动代理/);
+  await page.click('#confirm-dialog [value="cancel"]');
+  assert.match(await text('#shell-status'), /旧版/);
+  await page.click('#apply-shell');
+  await page.click('#confirm-action');
+  await page.waitForFunction(() => document.querySelector('#shell-status').textContent.includes('命令已安装'));
+  assert.match(await text('#message-text'), /重新登录服务器/);
+  assert.ok(await page.isVisible('#shell-usage'));
   await page.evaluate(() => { window.fixture.host.applied_changes = [{target: 'shell', pending: true}]; });
   await poll({ status: 'stopped' });
   assert.match(await text('#shell-status'), /待确认/);
+  assert.ok(await page.isHidden('#shell-usage'));
   assert.ok(await page.isEnabled('#remove-shell'));
   assert.ok(await page.isEnabled('[data-action="shell"]'));
   assert.deepEqual(errors, []);
