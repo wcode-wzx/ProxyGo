@@ -50,6 +50,36 @@ struct ProxyTestTarget {
     url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SshHostCandidate {
+    alias: String,
+    hostname: String,
+    username: String,
+    port: u16,
+    identity_file: Option<String>,
+    proxy_jump: Option<String>,
+    ssh_config: String,
+    warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SshImportPreview {
+    path: String,
+    hosts: Vec<SshHostCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DetectedProxy {
+    proxy: LocalProxy,
+    source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ImportResult {
+    imported: usize,
+    skipped: usize,
+}
+
 fn default_proxy_tests() -> Vec<ProxyTestTarget> {
     vec![
         ProxyTestTarget {
@@ -176,6 +206,20 @@ fn now_id(prefix: &str) -> String {
     format!("{prefix}-{millis}")
 }
 
+fn imported_host_id(alias: &str) -> String {
+    let safe = alias
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>();
+    format!("ssh-{}", safe.trim_matches('-'))
+}
+
 fn expand_home(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
@@ -183,6 +227,195 @@ fn expand_home(path: &str) -> PathBuf {
         }
     }
     PathBuf::from(path)
+}
+
+fn default_ssh_config_path() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".ssh/config")
+}
+
+fn run_command(command: &mut Command, label: &str) -> Result<String, String> {
+    let output = command
+        .output()
+        .map_err(|error| format!("{label}失败: {error}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            format!("{label}失败，退出码 {:?}", output.status.code())
+        } else {
+            format!("{label}失败: {detail}")
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn ssh_config_aliases(path: &PathBuf) -> Result<Vec<String>, String> {
+    let text =
+        fs::read_to_string(path).map_err(|error| format!("读取 SSH config 失败: {error}"))?;
+    let mut aliases = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let mut parts = line.split_whitespace();
+        let Some(keyword) = parts.next() else {
+            continue;
+        };
+        if !keyword.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        for alias in parts.take_while(|value| !value.starts_with('#')) {
+            if !alias.contains('*') && !alias.contains('?') && !alias.starts_with('!') {
+                aliases.push(alias.into());
+            }
+        }
+    }
+    aliases.sort();
+    aliases.dedup();
+    Ok(aliases)
+}
+
+fn ssh_config_values(path: &PathBuf, alias: &str) -> Result<SshHostCandidate, String> {
+    let mut command = Command::new("ssh");
+    command.args(["-G", "-F"]).arg(path).arg(alias);
+    let output = run_command(&mut command, "解析 SSH config")?;
+    let mut values = HashMap::new();
+    for line in output.lines() {
+        let mut parts = line.splitn(2, char::is_whitespace);
+        if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
+            values.insert(key, value.trim().to_string());
+        }
+    }
+    let hostname = values
+        .get("hostname")
+        .filter(|value| !value.is_empty() && *value != "none")
+        .cloned()
+        .ok_or_else(|| format!("主机 {alias} 没有有效的 HostName"))?;
+    let username = values
+        .get("user")
+        .filter(|value| !value.is_empty() && *value != "none")
+        .cloned()
+        .unwrap_or_default();
+    let port = values
+        .get("port")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(22);
+    let identity_file = values
+        .get("identityfile")
+        .and_then(|value| (!value.is_empty() && value != "none").then(|| value.clone()));
+    let proxy_jump = values
+        .get("proxyjump")
+        .and_then(|value| (!value.is_empty() && value != "none").then(|| value.clone()));
+    let warning = values
+        .get("proxycommand")
+        .filter(|value| *value != "none")
+        .map(|_| "此主机使用 ProxyCommand，导入后仍保留 SSH config 路径".into());
+    Ok(SshHostCandidate {
+        alias: alias.into(),
+        hostname,
+        username,
+        port,
+        identity_file,
+        proxy_jump,
+        ssh_config: path.to_string_lossy().into_owned(),
+        warning,
+    })
+}
+
+fn parse_proxy_url(value: &str, source: &str) -> Option<DetectedProxy> {
+    let value = value.trim();
+    let (scheme, rest) = value.split_once("://")?;
+    let kind = match scheme.to_ascii_lowercase().as_str() {
+        "http" => ProxyKind::Http,
+        "https" => ProxyKind::Https,
+        "socks5" | "socks5h" => ProxyKind::Socks5,
+        _ => return None,
+    };
+    let endpoint = rest.rsplit('@').next().unwrap_or(rest);
+    let endpoint = endpoint.split('/').next().unwrap_or(endpoint);
+    let (host, port) = endpoint.rsplit_once(':')?;
+    let port = port.parse().ok()?;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some(DetectedProxy {
+        proxy: LocalProxy {
+            kind,
+            host: host.trim_matches(['[', ']']).into(),
+            port,
+        },
+        source: source.into(),
+    })
+}
+
+fn detect_local_proxies() -> Vec<DetectedProxy> {
+    let mut proxies = Vec::new();
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        if let Ok(value) = std::env::var(name) {
+            if let Some(proxy) = parse_proxy_url(&value, &format!("环境变量 {name}")) {
+                proxies.push(proxy);
+            }
+        }
+    }
+    if cfg!(target_os = "macos") {
+        let mut command = Command::new("scutil");
+        command.arg("--proxy");
+        if let Ok(output) = run_command(&mut command, "读取系统代理") {
+            let values = output
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .map(|(key, value)| (key.trim(), value.trim()))
+                .collect::<HashMap<_, _>>();
+            for (enabled, host, port, kind, label) in [
+                (
+                    "HTTPEnable",
+                    "HTTPProxy",
+                    "HTTPPort",
+                    ProxyKind::Http,
+                    "macOS HTTP 代理",
+                ),
+                (
+                    "HTTPSEnable",
+                    "HTTPSProxy",
+                    "HTTPSPort",
+                    ProxyKind::Https,
+                    "macOS HTTPS 代理",
+                ),
+                (
+                    "SOCKSEnable",
+                    "SOCKSProxy",
+                    "SOCKSPort",
+                    ProxyKind::Socks5,
+                    "macOS SOCKS5 代理",
+                ),
+            ] {
+                if values.get(enabled) == Some(&"1") {
+                    if let (Some(host), Some(port)) = (
+                        values.get(host),
+                        values.get(port).and_then(|value| value.parse().ok()),
+                    ) {
+                        proxies.push(DetectedProxy {
+                            proxy: LocalProxy {
+                                kind,
+                                host: (*host).into(),
+                                port,
+                            },
+                            source: label.into(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    proxies.sort_by(|left, right| left.source.cmp(&right.source));
+    proxies.dedup_by(|left, right| left.proxy == right.proxy);
+    proxies
 }
 
 fn validate_host(host: &HostConfig) -> Result<(), String> {
@@ -552,6 +785,90 @@ fn list_hosts(state: State<'_, AppState>) -> Result<Vec<HostSummary>, String> {
 }
 
 #[tauri::command]
+fn scan_ssh_config(path: Option<String>) -> Result<SshImportPreview, String> {
+    let path = path
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| expand_home(&value))
+        .unwrap_or_else(default_ssh_config_path);
+    let hosts = ssh_config_aliases(&path)?
+        .into_iter()
+        .filter_map(|alias| ssh_config_values(&path, &alias).ok())
+        .collect();
+    Ok(SshImportPreview {
+        path: path.to_string_lossy().into_owned(),
+        hosts,
+    })
+}
+
+#[tauri::command]
+fn detect_proxies() -> Vec<DetectedProxy> {
+    detect_local_proxies()
+}
+
+#[tauri::command]
+fn import_ssh_hosts(
+    hosts: Vec<SshHostCandidate>,
+    proxy: LocalProxy,
+    remote_port_start: u16,
+    state: State<'_, AppState>,
+) -> Result<ImportResult, String> {
+    if hosts.is_empty() {
+        return Err("请至少选择一台 SSH 主机".into());
+    }
+    if proxy.host.is_empty() || proxy.port == 0 || remote_port_start == 0 {
+        return Err("代理地址、代理端口和远程监听端口不能为空".into());
+    }
+    let mut config = state
+        .config
+        .lock()
+        .map_err(|_| "配置锁已损坏".to_string())?;
+    let mut used_ports = config
+        .hosts
+        .iter()
+        .map(|host| host.remote_port)
+        .collect::<HashSet<_>>();
+    let mut imported = 0;
+    let mut skipped = 0;
+    for candidate in hosts {
+        let id = imported_host_id(&candidate.alias);
+        if config
+            .hosts
+            .iter()
+            .any(|host| host.name == candidate.alias || host.id == id)
+        {
+            skipped += 1;
+            continue;
+        }
+        let Some(remote_port) =
+            (remote_port_start..=u16::MAX).find(|port| used_ports.insert(*port))
+        else {
+            return Err("没有可用的远程监听端口".into());
+        };
+        let host = HostConfig {
+            id,
+            name: candidate.alias,
+            host: candidate.hostname,
+            port: candidate.port,
+            username: candidate.username,
+            identity_file: candidate.identity_file,
+            ssh_config: Some(candidate.ssh_config),
+            proxy_jump: candidate.proxy_jump,
+            docker_registry_mirrors: Vec::new(),
+            local_proxy: proxy.clone(),
+            remote_port,
+            auto_reconnect: true,
+            applied_changes: Vec::new(),
+            proxy_tests: default_proxy_tests(),
+        };
+        validate_host(&host)?;
+        config.hosts.push(host);
+        imported += 1;
+    }
+    state.save_config(&config)?;
+    Ok(ImportResult { imported, skipped })
+}
+
+#[tauri::command]
 fn save_host(host: HostConfig, state: State<'_, AppState>) -> Result<(), String> {
     validate_host(&host)?;
     let mut config = state
@@ -813,6 +1130,9 @@ fn main() {
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             list_hosts,
+            scan_ssh_config,
+            detect_proxies,
+            import_ssh_hosts,
             save_host,
             delete_host,
             start_tunnel,
@@ -927,6 +1247,19 @@ mod tests {
         assert!(wait_for_child(&mut child, Duration::from_millis(10))
             .expect_err("命令应超时")
             .contains("SSH 命令超时"));
+    }
+
+    #[test]
+    fn ssh_alias_parser_ignores_patterns_and_comments() {
+        let path = std::env::temp_dir().join(now_id("proxygo-ssh-config"));
+        fs::write(
+            &path,
+            "Host *\nHost Dev staging # concrete hosts\nHost ?\nHost !excluded\n",
+        )
+        .expect("写入 SSH config 测试文件失败");
+        let aliases = ssh_config_aliases(&path).expect("解析 SSH config 失败");
+        fs::remove_file(path).ok();
+        assert_eq!(aliases, ["Dev", "staging"]);
     }
 
     #[test]

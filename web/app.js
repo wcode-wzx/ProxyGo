@@ -4,11 +4,36 @@ let selectedId = null;
 let formDirty = false;
 let proxyResults = {};
 const proxyInFlight = new Set();
+let importCandidates = [];
+let detectedProxies = [];
 const $ = (id) => document.getElementById(id);
 const value = (id) => $(id).value.trim();
 let messageTimer;
 const message = (text, error = false) => { $('message-text').textContent = text; $('message').className = `toast ${error ? 'error' : ''}`; $('message').hidden = false; $('message').querySelector('.toast-icon').textContent = error ? '!' : '✓'; clearTimeout(messageTimer); messageTimer = setTimeout(() => { $('message').hidden = true; }, 6000); };
 function escapeHtml(text) { const div = document.createElement('div'); div.textContent = text; return div.innerHTML; }
+function importProxy() { return { kind: $('import-proxy-kind').value, host: $('import-proxy-host').value.trim(), port: Number($('import-proxy-port').value) }; }
+function showImportError(text) { $('import-error').textContent = text; $('import-error').hidden = !text; }
+function updateImportCount() {
+  const selected = document.querySelectorAll('#import-host-list input:checked').length;
+  $('import-count').textContent = importCandidates.length ? `已选择 ${selected} / ${importCandidates.length} 台主机` : '尚未扫描主机';
+  $('confirm-import').disabled = !selected || !importCandidates.length;
+}
+function renderImportHosts() {
+  $('import-host-list').innerHTML = importCandidates.length ? importCandidates.map((candidate, index) => `<label class="import-host-row"><input type="checkbox" data-import-index="${index}" checked /><span class="import-host-copy"><strong>${escapeHtml(candidate.alias)}</strong><span>${escapeHtml(candidate.username || '未配置用户')}@${escapeHtml(candidate.hostname)}:${candidate.port}${candidate.proxy_jump ? ` · ProxyJump ${escapeHtml(candidate.proxy_jump)}` : ''}</span>${candidate.warning ? `<small>${escapeHtml(candidate.warning)}</small>` : ''}</span></label>`).join('') : '<p class="field-help">没有找到可导入的具体 Host，或配置解析失败。</p>';
+  updateImportCount();
+}
+function renderDetectedProxies() {
+  $('detected-proxies').innerHTML = detectedProxies.length ? detectedProxies.map((item, index) => `<button type="button" class="proxy-choice" data-proxy-index="${index}">${escapeHtml(item.proxy.kind.toUpperCase())} ${escapeHtml(item.proxy.host)}:${item.proxy.port} · ${escapeHtml(item.source)}</button>`).join('') : '<span class="field-help">没有检测到本机代理，请手动填写。</span>';
+}
+function selectImportProxy(item, button) {
+  $('import-proxy-kind').value = item.proxy.kind; $('import-proxy-host').value = item.proxy.host; $('import-proxy-port').value = item.proxy.port;
+  document.querySelectorAll('.proxy-choice').forEach(choice => choice.classList.remove('active')); button?.classList.add('active');
+}
+async function openImport() {
+  $('import-modal').hidden = false; $('import-path').value = '~/.ssh/config'; importCandidates = []; showImportError(''); renderImportHosts();
+  try { detectedProxies = await invoke('detect_proxies'); renderDetectedProxies(); } catch { detectedProxies = []; renderDetectedProxies(); }
+}
+function closeImport() { $('import-modal').hidden = true; }
 function defaultProxyTests() { return [{ id: 'google', name: 'Google', icon: 'G', url: 'https://www.google.com/generate_204' }, { id: 'github', name: 'GitHub', icon: '⌘', url: 'https://github.com/' }]; }
 function proxyEnvironment(host) {
   const scheme = host.local_proxy.kind === 'socks5' ? 'socks5' : host.local_proxy.kind === 'https' ? 'https' : 'http';
@@ -198,6 +223,26 @@ $('host-form').onsubmit = async (event) => {
   } catch (error) { message(String(error), true); }
 };
 $('new-host').onclick = $('top-new').onclick = $('welcome-add').onclick = () => { if (canSwitch()) emptyForm(); };
+$('import-hosts').onclick = () => { if (canSwitch()) openImport(); };
+$('close-import').onclick = $('cancel-import').onclick = closeImport;
+$('import-modal').onclick = (event) => { if (event.target === $('import-modal')) closeImport(); };
+$('scan-import').onclick = async () => {
+  showImportError(''); $('scan-import').disabled = true;
+  try {
+    const preview = await invoke('scan_ssh_config', { path: $('import-path').value.trim() });
+    $('import-path').value = preview.path; importCandidates = preview.hosts; renderImportHosts();
+  } catch (error) { importCandidates = []; renderImportHosts(); showImportError(String(error)); }
+  $('scan-import').disabled = false;
+};
+$('import-host-list').onchange = updateImportCount;
+$('detected-proxies').onclick = (event) => { const button = event.target.closest('[data-proxy-index]'); if (button) selectImportProxy(detectedProxies[Number(button.dataset.proxyIndex)], button); };
+$('confirm-import').onclick = async () => {
+  const selected = [...document.querySelectorAll('#import-host-list input:checked')].map(input => importCandidates[Number(input.dataset.importIndex)]);
+  try {
+    const result = await invoke('import_ssh_hosts', { hosts: selected, proxy: importProxy(), remotePortStart: Number($('import-remote-port').value) });
+    closeImport(); await refresh(); message(`已导入 ${result.imported} 台主机，跳过 ${result.skipped} 台`);
+  } catch (error) { showImportError(String(error)); }
+};
 $('home-button').onclick = () => { if (canSwitch()) setTab('overview'); };
 tabs.forEach(tab => {
   tab.onclick = () => {

@@ -17,6 +17,7 @@
         <div id="hosts" class="host-list"></div>
         <div id="empty" class="sidebar-empty"><div class="empty-icon">⌁</div><p>还没有主机</p><small>添加一台服务器开始使用</small></div>
         <button id="new-host" class="add-host"><span>＋</span>添加 SSH 主机</button>
+        <button id="import-hosts" class="import-host"><span>⇩</span>从 SSH Config 导入</button>
         <div class="sidebar-footer"><span class="version-dot"></span><span>ProxyGo 0.1 MVP</span><span>作者：wcode-wzx</span><a href="https://github.com/wcode-wzx/ProxyGo" target="_blank" rel="noreferrer">GitHub · wcode-wzx/ProxyGo</a></div>
       </aside>
 
@@ -68,6 +69,16 @@
         </div>
       </main>
     </div>
+    <section id="import-modal" class="modal" hidden>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="import-title">
+        <div class="modal-heading"><div><div class="eyebrow">IMPORT WORKFLOW</div><h2 id="import-title">从 SSH Config 导入</h2><p>读取本机 SSH 配置和代理设置，不会复制私钥内容。</p></div><button id="close-import" class="toast-close" type="button" aria-label="关闭导入窗口">×</button></div>
+        <div class="import-step"><label>SSH Config 路径<input id="import-path" placeholder="~/.ssh/config" /></label><button id="scan-import" type="button" class="secondary-button small">扫描主机</button></div>
+        <div id="import-error" class="import-error" hidden></div>
+        <div id="import-host-list" class="import-host-list"><p class="field-help">填写路径后点击“扫描主机”。</p></div>
+        <div class="import-proxy"><div class="card-heading"><div class="card-icon purple">◈</div><div><h3>本机代理</h3><p>可使用检测到的代理，或手动填写</p></div></div><div id="detected-proxies" class="detected-proxies"></div><div class="form-grid import-proxy-grid"><label>协议类型<select id="import-proxy-kind"><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select></label><label>代理地址<input id="import-proxy-host" value="127.0.0.1" /></label><label>代理端口<input id="import-proxy-port" type="number" min="1" max="65535" value="7890" /></label><label>远程起始端口<input id="import-remote-port" type="number" min="1" max="65535" value="18080" /></label></div></div>
+        <div class="modal-footer"><span id="import-count" class="field-help">尚未扫描主机</span><div class="button-row"><button id="cancel-import" type="button" class="secondary-button">取消</button><button id="confirm-import" type="button" class="primary-button" disabled>导入选中主机 <span>→</span></button></div></div>
+      </div>
+    </section>
     <script src="app.js"></script>
   </body>
 </html>
