@@ -3,12 +3,29 @@ let hosts = [];
 let selectedId = null;
 let formDirty = false;
 let proxyResults = {};
+const proxyInFlight = new Set();
 const $ = (id) => document.getElementById(id);
 const value = (id) => $(id).value.trim();
 let messageTimer;
 const message = (text, error = false) => { $('message-text').textContent = text; $('message').className = `toast ${error ? 'error' : ''}`; $('message').hidden = false; $('message').querySelector('.toast-icon').textContent = error ? '!' : '✓'; clearTimeout(messageTimer); messageTimer = setTimeout(() => { $('message').hidden = true; }, 6000); };
 function escapeHtml(text) { const div = document.createElement('div'); div.textContent = text; return div.innerHTML; }
 function defaultProxyTests() { return [{ id: 'google', name: 'Google', icon: 'G', url: 'https://www.google.com/generate_204' }, { id: 'github', name: 'GitHub', icon: '⌘', url: 'https://github.com/' }]; }
+function proxyEnvironment(host) {
+  const scheme = host.local_proxy.kind === 'socks5' ? 'socks5' : host.local_proxy.kind === 'https' ? 'https' : 'http';
+  const endpoint = `${scheme}://127.0.0.1:${host.remote_port}`;
+  return `export https_proxy=${endpoint} http_proxy=${endpoint} all_proxy=${endpoint}`;
+}
+async function copyProxyEnvironment(host) {
+  const text = proxyEnvironment(host);
+  try {
+    await navigator.clipboard.writeText(text);
+    message('目标环境变量已复制');
+  } catch {
+    const input = document.createElement('textarea');
+    input.value = text; document.body.appendChild(input); input.select(); document.execCommand('copy'); input.remove();
+    message('目标环境变量已复制');
+  }
+}
 function proxyTestRows() { return [...document.querySelectorAll('.proxy-test-editor')].map((row) => ({ id: row.dataset.id, name: row.querySelector('.proxy-test-name').value.trim(), icon: row.querySelector('.proxy-test-icon').value.trim(), url: row.querySelector('.proxy-test-url').value.trim() })); }
 function renderProxyTestEditors(tests) {
   const container = $('proxy-test-editors');
@@ -22,7 +39,9 @@ function renderProxyTestEditors(tests) {
 }
 function renderProxyTestResults(tests) {
   const container = $('proxy-test-results');
-  container.innerHTML = tests.length ? tests.map((test) => `<article class="proxy-test-result" data-test-id="${escapeHtml(test.id)}"><span class="proxy-result-icon">${escapeHtml(test.icon)}</span><div class="proxy-result-copy"><strong>${escapeHtml(test.name)}</strong><small>${escapeHtml(test.url)}</small></div><span class="proxy-result-latency">${escapeHtml(proxyResults[test.id] || '未测试')}</span><button type="button" class="secondary-button small proxy-run-test">测试</button></article>`).join('') : '<p class="field-help">还没有测试目标，请到配置页添加。</p>';
+  const busy = tests.some(test => proxyInFlight.has(`${selectedId}:${test.id}`));
+  $('test-all-proxy').disabled = !tests.length || busy;
+  container.innerHTML = tests.length ? tests.map((test) => { const testing = proxyInFlight.has(`${selectedId}:${test.id}`); return `<article class="proxy-test-result" data-test-id="${escapeHtml(test.id)}"><span class="proxy-result-icon">${escapeHtml(test.icon)}</span><div class="proxy-result-copy"><strong>${escapeHtml(test.name)}</strong><small>${escapeHtml(test.url)}</small></div><span class="proxy-result-latency">${escapeHtml(proxyResults[test.id] || '未测试')}</span><button type="button" class="secondary-button small proxy-run-test" ${testing ? 'disabled' : ''}>${testing ? '测试中…' : '测试'}</button></article>`; }).join('') : '<p class="field-help">还没有测试目标，请到配置页添加。</p>';
 }
 const tabs = document.querySelectorAll('#dashboard [data-tab]');
 let activeTab = 'overview';
@@ -74,7 +93,8 @@ function updateActions({host, status, error}) {
   const reconnecting = status === 'reconnecting';
   const applied = host.applied_changes.some(change => change.target === 'shell');
   $('test-ssh').disabled = formDirty;
-  $('test-proxy').disabled = formDirty || !running;
+  const firstProxyTest = host.proxy_tests?.[0]?.id;
+  $('test-proxy').disabled = formDirty || !running || (firstProxyTest && proxyInFlight.has(`${selectedId}:${firstProxyTest}`));
   $('start').disabled = formDirty || running || reconnecting;
   $('stop').disabled = !running && !reconnecting;
   $('apply-shell').disabled = formDirty || !running || applied;
@@ -101,7 +121,9 @@ function render() {
     card.dataset.id = item.host.id;
     const state = item.status === 'reconnecting' ? `重连中…${item.retry_in ? ` ${item.retry_in}s` : ''}` : (item.status === 'connected' ? '隧道运行中' : '已停止');
     card.title = item.error || '';
-    card.innerHTML = `<button class="host-summary" type="button"><strong>${escapeHtml(item.host.name)}</strong><span>${escapeHtml(item.host.username)}@${escapeHtml(item.host.host)}</span><em class="${item.status === 'connected' ? 'online' : ''}">${state}${item.host.applied_changes.length ? ' · Shell 已配置' : ''}</em></button><div class="host-quick-actions"><button type="button" data-action="tunnel" title="${item.status === 'connected' ? '停止隧道' : '开启隧道'}">${item.status === 'connected' ? '■' : '▶'}</button><button type="button" data-action="ssh" title="测试 SSH">SSH</button><button type="button" data-action="proxy" title="测试代理">⇄</button><button type="button" data-action="shell" title="${item.host.applied_changes.length ? '移除 Shell 代理' : '应用 Shell 代理'}">$</button><button type="button" data-action="docker" title="Docker 配置">▣</button><button type="button" data-action="edit" title="编辑配置">⚙</button></div>`;
+    const tunnelTip = item.status === 'connected' ? '停止 SSH 隧道' : '开启 SSH 隧道';
+    const shellTip = item.host.applied_changes.length ? '移除 Shell 代理' : '应用 Shell 代理';
+    card.innerHTML = `<button class="host-summary" type="button"><strong>${escapeHtml(item.host.name)}</strong><span>${escapeHtml(item.host.username)}@${escapeHtml(item.host.host)}</span><em class="${item.status === 'connected' ? 'online' : ''}">${state}${item.host.applied_changes.length ? ' · Shell 已配置' : ''}</em></button><div class="host-quick-actions"><button type="button" data-action="tunnel" data-tooltip="${tunnelTip}" aria-label="${tunnelTip}" title="${tunnelTip}">${item.status === 'connected' ? '■' : '▶'}</button><button type="button" data-action="ssh" data-tooltip="测试 SSH 连接" aria-label="测试 SSH 连接" title="测试 SSH 连接">SSH</button><button type="button" data-action="proxy" data-tooltip="打开代理延迟测试" aria-label="打开代理延迟测试" title="打开代理延迟测试">⇄</button><button type="button" data-action="shell" data-tooltip="${shellTip}" aria-label="${shellTip}" title="${shellTip}">$</button><button type="button" data-action="env" data-tooltip="复制目标环境变量" aria-label="复制目标环境变量" title="复制目标环境变量">⧉</button><button type="button" data-action="docker" data-tooltip="Docker 配置" aria-label="Docker 配置" title="Docker 配置">▣</button><button type="button" data-action="edit" data-tooltip="编辑主机配置" aria-label="编辑主机配置" title="编辑主机配置">⚙</button></div>`;
     card.onclick = async (event) => {
       const action = event.target.closest('[data-action]')?.dataset.action;
       if (!action) return openHost(item, 'operations');
@@ -117,6 +139,7 @@ function openHost(item, tab) {
 }
 async function quickAction(item, action) {
   const id = item.host.id;
+  if (action === 'env') return copyProxyEnvironment(item.host);
   if (action === 'edit' || action === 'docker') return openHost(item, action === 'edit' ? 'basic' : 'docker');
   try {
     if (action === 'tunnel') await invoke(item.status === 'connected' || item.status === 'reconnecting' ? 'stop_tunnel' : 'start_tunnel', { id });
@@ -208,7 +231,7 @@ $('delete').onclick = async () => {
   } catch (error) { message(String(error), true); }
 };
 $('test-ssh').onclick = async () => { if (!selectedId) return message('请先保存并选择主机', true); try { message(await invoke('test_ssh', { id: selectedId })); } catch (error) { message(String(error), true); } };
-$('test-proxy').onclick = async () => { if (!selectedId) return message('请先保存并选择主机', true); try { message(await invoke('test_proxy', { id: selectedId })); } catch (error) { message(String(error), true); } };
+$('test-proxy').onclick = async () => { const item = hosts.find(entry => entry.host.id === selectedId); const test = item?.host.proxy_tests?.[0]; if (!test) return message('没有配置代理测试目标', true); await runProxyTest(test); };
 $('proxy-test-results').onclick = async (event) => {
   const button = event.target.closest('.proxy-run-test');
   if (!button) return;
@@ -218,11 +241,16 @@ $('proxy-test-results').onclick = async (event) => {
 };
 async function runProxyTest(test) {
   if (!selectedId) return;
-  proxyResults[test.id] = '测试中…'; renderProxyTestResults(hosts.find(item => item.host.id === selectedId)?.host.proxy_tests || []);
+  const hostId = selectedId;
+  const key = `${hostId}:${test.id}`;
+  if (proxyInFlight.has(key)) return;
+  proxyInFlight.add(key);
+  proxyResults[test.id] = '测试中…'; renderProxyTestResults(hosts.find(item => item.host.id === hostId)?.host.proxy_tests || []);
   try {
-    const result = await invoke('test_proxy_target', { id: selectedId, target: test });
-    proxyResults[test.id] = `${result.latency_ms} ms`;
+    const result = await invoke('test_proxy_target', { id: hostId, target: test });
+    if (selectedId === hostId) proxyResults[test.id] = `${result.latency_ms} ms`;
   } catch (error) { proxyResults[test.id] = '失败'; message(String(error), true); }
+  proxyInFlight.delete(key);
   renderProxyTestResults(hosts.find(item => item.host.id === selectedId)?.host.proxy_tests || []);
 }
 $('test-all-proxy').onclick = async () => {

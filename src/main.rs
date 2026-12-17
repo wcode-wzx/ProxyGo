@@ -322,6 +322,15 @@ fn ssh_base_args(host: &HostConfig) -> Vec<String> {
 }
 
 fn run_ssh(host: &HostConfig, remote_args: &[&str], input: Option<&str>) -> Result<String, String> {
+    run_ssh_with_timeout(host, remote_args, input, Duration::from_secs(60))
+}
+
+fn run_ssh_with_timeout(
+    host: &HostConfig,
+    remote_args: &[&str],
+    input: Option<&str>,
+    timeout: Duration,
+) -> Result<String, String> {
     validate_host(host)?;
     let mut command = Command::new("ssh");
     command
@@ -341,9 +350,10 @@ fn run_ssh(host: &HostConfig, remote_args: &[&str], input: Option<&str>) -> Resu
             .write_all(script.as_bytes())
             .map_err(|e| format!("发送远程脚本失败: {e}"))?;
     }
+    wait_for_child(&mut child, timeout)?;
     let output = child
         .wait_with_output()
-        .map_err(|e| format!("等待 ssh 失败: {e}"))?;
+        .map_err(|e| format!("读取 ssh 输出失败: {e}"))?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if message.is_empty() {
@@ -353,6 +363,28 @@ fn run_ssh(host: &HostConfig, remote_args: &[&str], input: Option<&str>) -> Resu
         });
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+fn wait_for_child(child: &mut std::process::Child, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break Ok(()),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("SSH 命令超时（{} 秒）", timeout.as_secs()));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("检查 ssh 状态失败: {error}"));
+            }
+        }
+    }
 }
 
 fn shell_quote(value: &str) -> String {
@@ -656,7 +688,12 @@ fn test_proxy_target(
         proxy = shell_quote(&url),
         target = shell_quote(&target.url)
     );
-    let output = run_ssh(&host, &["sh", "-s"], Some(&command))?;
+    let output = run_ssh_with_timeout(
+        &host,
+        &["sh", "-s"],
+        Some(&command),
+        Duration::from_secs(30),
+    )?;
     let seconds = output
         .trim()
         .parse::<f64>()
@@ -879,6 +916,17 @@ mod tests {
             },
         ];
         assert!(validate_host(&value).is_err());
+    }
+
+    #[test]
+    fn ssh_timeout_is_reported() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 1"])
+            .spawn()
+            .expect("启动超时测试命令失败");
+        assert!(wait_for_child(&mut child, Duration::from_millis(10))
+            .expect_err("命令应超时")
+            .contains("SSH 命令超时"));
     }
 
     #[test]
