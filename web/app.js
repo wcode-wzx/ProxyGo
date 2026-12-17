@@ -2,10 +2,11 @@ const invoke = window.__TAURI__.core.invoke;
 let hosts = [];
 let selectedId = null;
 let formDirty = false;
-let proxyResults = {};
+const proxyResults = new Map();
 const proxyInFlight = new Set();
 let importCandidates = [];
 let detectedProxies = [];
+let scanVersion = 0;
 let connectionState = 'active';
 const $ = (id) => document.getElementById(id);
 const value = (id) => $(id).value.trim();
@@ -20,12 +21,51 @@ function importItem(index) {
   return { candidate, proxy: { kind: row.querySelector('.import-kind').value, host: row.querySelector('.import-proxy-host').value.trim(), port: Number(row.querySelector('.import-proxy-port').value) }, remote_port: Number(row.querySelector('.import-remote-port').value), overwrite: row.querySelector('.import-overwrite')?.checked || false };
 }
 function updateImportCount() {
-  const selected = document.querySelectorAll('#import-host-list input:checked').length;
-  $('import-count').textContent = importCandidates.length ? `已选择 ${selected} / ${importCandidates.length} 台主机` : '尚未扫描主机';
-  $('confirm-import').disabled = !selected || !importCandidates.length;
+  const selected = [...document.querySelectorAll('#import-host-list [data-import-index]:checked')];
+  const used = new Set(hosts.map(item => item.host.remote_port));
+  const pending = [];
+  let invalid = false;
+  for (const check of selected) {
+    const row = check.closest('.import-host-row');
+    const port = row.querySelector('.import-remote-port');
+    if (port.dataset.fixed) used.add(Number(port.value));
+    else pending.push(port);
+  }
+  let next = Number(value('import-remote-port'));
+  for (const port of pending) {
+    while (used.has(next)) next++;
+    port.value = Number.isInteger(next) && next > 0 && next <= 65535 ? next++ : '';
+    if (!port.value) invalid = true;
+  }
+  $('import-count').textContent = invalid ? '没有可用端口，请调整起始端口' : importCandidates.length ? `已选择 ${selected.length} / ${importCandidates.length} 台主机` : '尚未扫描主机';
+  $('confirm-import').disabled = invalid || !selected.length;
+}
+function setRowProxy(row, proxy) {
+  row.querySelector('.import-kind').value = proxy.kind;
+  row.querySelector('.import-proxy-host').value = proxy.host;
+  row.querySelector('.import-proxy-port').value = proxy.port || '';
 }
 function renderImportHosts() {
-  $('import-host-list').innerHTML = importCandidates.length ? importCandidates.map((candidate, index) => `<div class="import-host-row"><label class="import-host-select"><input type="checkbox" data-import-index="${index}" ${candidate.importable ? 'checked' : 'disabled'} /><span class="import-host-copy"><strong>${escapeHtml(candidate.alias)}${candidate.existing ? ' · 已存在' : ''}</strong><span>${escapeHtml(candidate.username || '未配置用户')}@${escapeHtml(candidate.hostname || '无法解析')}:${candidate.port}${candidate.proxy_jump ? ` · ProxyJump ${escapeHtml(candidate.proxy_jump)}` : ''}</span>${candidate.warning ? `<small>${escapeHtml(candidate.warning)}</small>` : ''}</span></label><div class="import-host-options"><select class="import-kind"><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select><input class="import-proxy-host" value="127.0.0.1" aria-label="代理地址" /><input class="import-proxy-port" type="number" min="1" max="65535" value="7890" aria-label="代理端口" /><input class="import-remote-port" type="number" min="1" max="65535" value="${18080 + index}" aria-label="远程端口" /><label class="import-overwrite-label" ${candidate.existing ? '' : 'hidden'}><input class="import-overwrite" type="checkbox" /> 更新已有</label></div></div>`).join('') : '<p class="field-help">没有找到可导入的具体 Host，或配置解析失败。</p>';
+  $('import-host-list').innerHTML = importCandidates.length ? importCandidates.map((candidate, index) => `
+    <div class="import-host-row"><label class="import-host-select">
+      <input type="checkbox" data-import-index="${index}" ${!candidate.importable ? 'disabled' : candidate.existing_id ? '' : 'checked'} />
+      <span class="import-host-copy"><strong>${escapeHtml(candidate.alias)}${candidate.existing_id ? ' · 已存在，勾选更新' : ''}</strong>
+      <span>${escapeHtml(candidate.username || '未配置用户')}@${escapeHtml(candidate.hostname || '无法解析')}:${candidate.port}${candidate.proxy_jump ? ` · ProxyJump ${escapeHtml(candidate.proxy_jump)}` : ''}</span>
+      ${candidate.warning ? `<small>${escapeHtml(candidate.warning)}</small>` : ''}</span></label>
+      <div class="import-host-options" ${candidate.importable ? '' : 'hidden'}>
+        <select class="import-kind" aria-label="代理类型"><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select>
+        <input class="import-proxy-host" aria-label="代理地址" /><input class="import-proxy-port" type="number" min="1" max="65535" aria-label="代理端口" />
+        <input class="import-remote-port" type="number" min="1" max="65535" aria-label="远程端口" />
+        <label class="import-overwrite-label" ${candidate.existing_id ? '' : 'hidden'}><input class="import-overwrite" type="checkbox" /> 更新已有</label></div></div>`).join('') : '<p class="field-help">请扫描配置文件，选择要导入的主机。</p>';
+  document.querySelectorAll('.import-host-row').forEach((row, i) => {
+    const existing = hosts.find(item => item.host.id === importCandidates[i].existing_id)?.host;
+    setRowProxy(row, existing?.local_proxy || importProxy());
+    if (existing) {
+      const port = row.querySelector('.import-remote-port');
+      port.value = existing.remote_port;
+      port.dataset.fixed = 'true';
+    }
+  });
   updateImportCount();
 }
 function renderDetectedProxies() {
@@ -33,14 +73,16 @@ function renderDetectedProxies() {
 }
 function selectImportProxy(item, button) {
   $('import-proxy-kind').value = item.proxy.kind; $('import-proxy-host').value = item.proxy.host; $('import-proxy-port').value = item.proxy.port;
-  document.querySelectorAll('.import-host-row').forEach(row => { row.querySelector('.import-kind').value = item.proxy.kind; row.querySelector('.import-proxy-host').value = item.proxy.host; row.querySelector('.import-proxy-port').value = item.proxy.port; });
+  document.querySelectorAll('.import-host-row').forEach(row => {
+    if (row.querySelector('[data-import-index]').checked) setRowProxy(row, item.proxy);
+  });
   document.querySelectorAll('.proxy-choice').forEach(choice => choice.classList.remove('active')); button?.classList.add('active');
 }
 async function openImport() {
   $('import-modal').hidden = false; $('import-path').value = '~/.ssh/config'; importCandidates = []; showImportError(''); renderImportHosts();
   try { detectedProxies = await invoke('detect_proxies'); renderDetectedProxies(); } catch { detectedProxies = []; renderDetectedProxies(); }
 }
-function closeImport() { $('import-modal').hidden = true; }
+function closeImport() { scanVersion++; $('scan-import').disabled = false; $('import-modal').hidden = true; }
 function defaultProxyTests() { return [{ id: 'google', name: 'Google', icon: 'G', url: 'https://www.google.com/generate_204' }, { id: 'github', name: 'GitHub', icon: '⌘', url: 'https://github.com/' }]; }
 function proxyEnvironment(host) {
   const scheme = host.local_proxy.kind === 'socks5' ? 'socks5' : host.local_proxy.kind === 'https' ? 'https' : 'http';
@@ -73,7 +115,7 @@ function renderProxyTestResults(tests) {
   const container = $('proxy-test-results');
   const busy = tests.some(test => proxyInFlight.has(`${selectedId}:${test.id}`));
   $('test-all-proxy').disabled = !tests.length || busy;
-  container.innerHTML = tests.length ? tests.map((test) => { const testing = proxyInFlight.has(`${selectedId}:${test.id}`); return `<article class="proxy-test-result" data-test-id="${escapeHtml(test.id)}"><span class="proxy-result-icon">${escapeHtml(test.icon)}</span><div class="proxy-result-copy"><strong>${escapeHtml(test.name)}</strong><small>${escapeHtml(test.url)}</small></div><span class="proxy-result-latency">${escapeHtml(proxyResults[test.id] || '未测试')}</span><button type="button" class="secondary-button small proxy-run-test" ${testing ? 'disabled' : ''}>${testing ? '测试中…' : '测试'}</button></article>`; }).join('') : '<p class="field-help">还没有测试目标，请到配置页添加。</p>';
+  container.innerHTML = tests.length ? tests.map((test) => { const key = `${selectedId}:${test.id}`; const testing = proxyInFlight.has(key); return `<article class="proxy-test-result" data-test-id="${escapeHtml(test.id)}"><span class="proxy-result-icon">${escapeHtml(test.icon)}</span><div class="proxy-result-copy"><strong>${escapeHtml(test.name)}</strong><small>${escapeHtml(test.url)}</small></div><span class="proxy-result-latency">${escapeHtml(proxyResults.get(key) || '未测试')}</span><button type="button" class="secondary-button small proxy-run-test" ${testing ? 'disabled' : ''}>${testing ? '测试中…' : '测试'}</button></article>`; }).join('') : '<p class="field-help">还没有测试目标，请到配置页添加。</p>';
 }
 const tabs = document.querySelectorAll('#dashboard [data-tab]');
 let activeTab = 'overview';
@@ -102,7 +144,6 @@ function emptyForm(tab = 'basic') {
   $('docker-config').value = '';
   $('test-ssh').disabled = $('test-proxy').disabled = true;
   selectedId = null; $('host-form').reset(); $('id').value = `host-${Date.now()}`; $('port').value = 22; $('remote-port').value = 18080; $('auto-reconnect').checked = true; $('proxy-host').value = '127.0.0.1'; $('proxy-port').value = 7890;
-  proxyResults = {};
   renderProxyTestEditors(defaultProxyTests()); renderProxyTestResults(defaultProxyTests());
   $('editor-title').textContent = '新增主机'; $('editor-subtitle').textContent = '配置 SSH 连接和本地代理来源'; $('connection-badge').className = 'status-badge stopped'; $('connection-status').textContent = '未连接'; $('delete').hidden = true; document.querySelectorAll('.host-item').forEach((item) => item.classList.remove('selected'));
   $('generate-docker').disabled = true;
@@ -122,13 +163,14 @@ function edit(item, tab = 'basic') {
 }
 function updateActions({host, status, error}) {
   const running = status === 'connected';
+  const connecting = status === 'connecting';
   const reconnecting = status === 'reconnecting';
   const applied = host.applied_changes.some(change => change.target === 'shell');
   $('test-ssh').disabled = formDirty;
   const firstProxyTest = host.proxy_tests?.[0]?.id;
   $('test-proxy').disabled = formDirty || !running || (firstProxyTest && proxyInFlight.has(`${selectedId}:${firstProxyTest}`));
-  $('start').disabled = formDirty || running || reconnecting;
-  $('stop').disabled = !running && !reconnecting;
+  $('start').disabled = formDirty || running || connecting || reconnecting;
+  $('stop').disabled = !running && !connecting && !reconnecting;
   $('apply-shell').disabled = formDirty || !running || applied;
   $('remove-shell').disabled = !applied;
   $('generate-docker').disabled = formDirty;
@@ -138,16 +180,20 @@ function updateActions({host, status, error}) {
   const badge = $('connection-badge');
   badge.className = `status-badge ${status}`;
   badge.title = error || '';
-  $('connection-status').textContent = status === 'connected' ? '隧道已连接' : status === 'reconnecting' ? '正在重连' : '未连接';
+  $('connection-status').textContent = status === 'connected' ? '隧道已连接' : status === 'connecting' ? '正在连接' : status === 'reconnecting' ? '正在重连' : '未连接';
   $('dirty').hidden = !formDirty;
   renderProxyTestResults(host.proxy_tests || defaultProxyTests());
   updateRoutePreview();
 }
 function updateRoutePreview() { const proxyHost = value('proxy-host') || '127.0.0.1'; const proxyPort = value('proxy-port') || '7890'; const remotePort = value('remote-port') || '18080'; $('route-preview').innerHTML = `${escapeHtml(proxyHost)}:${escapeHtml(proxyPort)} <b>→ SSH →</b> 127.0.0.1:${escapeHtml(remotePort)}`; }
 function proxyEndpoint(host) { const scheme = host.local_proxy.kind === 'socks5' ? 'socks5' : host.local_proxy.kind; return `${scheme}://${host.local_proxy.host}:${host.local_proxy.port}`; }
+function formatBytes(bytes = 0) { if (bytes < 1024) return `${bytes} B`; const units = ['KB', 'MB', 'GB', 'TB']; let value = bytes; let unit = -1; do { value /= 1024; unit++; } while (value >= 1024 && unit < units.length - 1); return `${value.toFixed(value >= 10 ? 1 : 2)} ${units[unit]}`; }
+function trafficChart(traffic = {}) { const samples = traffic.samples || []; if (!samples.length) return ''; const max = Math.max(1, ...samples.flatMap(sample => [sample.up, sample.down])); return `<span class="traffic-chart" title="最近 30 秒吞吐"><i class="traffic-up">${samples.map(sample => `<b style="height:${Math.max(2, Math.round(sample.up / max * 18))}px"></b>`).join('')}</i><i class="traffic-down">${samples.map(sample => `<b style="height:${Math.max(2, Math.round(sample.down / max * 18))}px"></b>`).join('')}</i></span>`; }
+function formatDuration(start) { if (!start) return '—'; const seconds = Math.max(0, Math.floor(Date.now() / 1000 - start)); const hours = Math.floor(seconds / 3600); const minutes = Math.floor(seconds % 3600 / 60); return `${hours ? `${hours}h ` : ''}${minutes}m ${seconds % 60}s`; }
+function formatTimestamp(value) { return value ? new Date(value * 1000).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—'; }
 function renderConnections() {
-  const active = hosts.filter(item => item.status === 'connected' || item.status === 'reconnecting');
-  const closed = hosts.filter(item => item.status === 'stopped');
+  const active = hosts.filter(item => item.status === 'connected' || item.status === 'connecting' || item.status === 'reconnecting');
+  const closed = hosts.filter(item => item.status === 'stopped' || item.status === 'neverconnected');
   $('active-connection-count').textContent = active.length;
   $('closed-connection-count').textContent = closed.length;
   const stateHosts = connectionState === 'active' ? active : closed;
@@ -161,9 +207,15 @@ function renderConnections() {
   });
   $('connection-list').innerHTML = filtered.map(item => {
     const host = item.host;
-    const status = item.status === 'connected' ? '活跃' : item.status === 'reconnecting' ? `重连中${item.retry_in ? ` · ${item.retry_in}s` : ''}` : '已关闭';
-    const statusClass = item.status === 'connected' ? 'online' : item.status === 'reconnecting' ? 'reconnecting' : 'closed';
-    return `<button type="button" class="connection-row" data-connection-id="${escapeHtml(host.id)}"><span class="connection-host"><strong>${escapeHtml(host.name)}</strong><small>${escapeHtml(host.username)}@${escapeHtml(host.host)}:${host.port}</small></span><span class="connection-address">${escapeHtml(host.host)}:${host.port}</span><span class="connection-port">127.0.0.1:${host.remote_port}</span><span class="connection-proxy">${escapeHtml(proxyEndpoint(host))}</span><span class="connection-status ${statusClass}"><i></i>${status}</span><span class="connection-arrow">›</span></button>`;
+    const status = item.status === 'connected' ? '活跃' : item.status === 'connecting' ? '连接中' : item.status === 'reconnecting' ? `重连中${item.retry_in ? ` · ${item.retry_in}s` : ''}` : item.status === 'neverconnected' ? '未连接' : '已关闭';
+    const statusClass = item.status === 'connected' ? 'online' : item.status === 'connecting' ? 'connecting' : item.status === 'reconnecting' ? 'reconnecting' : 'closed';
+    const traffic = item.traffic || {};
+    const details = item.status === 'connected'
+      ? [formatDuration(item.connected_at), `↑${formatBytes(traffic.up)} ↓${formatBytes(traffic.down)}`, `↑${formatBytes(traffic.up_rate)}/s ↓${formatBytes(traffic.down_rate)}/s`]
+      : [`${item.reconnect_count || 0} 次重连`, `上次断开 ${formatTimestamp(item.disconnected_at)}`];
+    details.push(`${traffic.streams?.length || 0} TCP`);
+    const streams = (traffic.streams || []).map(stream => `<button type="button" class="stream-close" data-stream-id="${stream}" title="断开 TCP ${stream}">×${stream}</button>`).join('');
+    return `<div class="connection-row" role="button" tabindex="0" data-connection-id="${escapeHtml(host.id)}"><span class="connection-host"><strong>${escapeHtml(host.name)}</strong><small>${escapeHtml(item.history?.length ? `${item.history.length} 次历史会话 · ${item.history[0].reason}` : `${item.reconnect_count || 0} 次重连`)}</small></span><span class="connection-address">${escapeHtml(host.host)}:${host.port}</span><span class="connection-port">127.0.0.1:${host.remote_port}</span><span class="connection-proxy"><b>${escapeHtml(proxyEndpoint(host))}</b><small>${details.map(text => `<span>${escapeHtml(text)}</span>`).join('')}</small>${trafficChart(traffic)}${streams}</span><span class="connection-status ${statusClass}" title="${escapeHtml(item.last_error || item.error || '')}"><i></i>${status}</span><span class="connection-arrow">›</span></div>`;
   }).join('');
   $('connection-empty').hidden = filtered.length !== 0;
 }
@@ -173,11 +225,12 @@ function render() {
     const card = document.createElement('div');
     card.className = `host-item ${item.host.id === selectedId ? 'selected' : ''}`;
     card.dataset.id = item.host.id;
-    const state = item.status === 'reconnecting' ? `重连中…${item.retry_in ? ` ${item.retry_in}s` : ''}` : (item.status === 'connected' ? '隧道运行中' : '已停止');
+    const state = item.status === 'reconnecting' ? `重连中…${item.retry_in ? ` ${item.retry_in}s` : ''}` : item.status === 'connecting' ? '连接中…' : item.status === 'neverconnected' ? '未连接' : (item.status === 'connected' ? '隧道运行中' : '已停止');
     card.title = item.error || '';
-    const tunnelTip = item.status === 'connected' ? '停止 SSH 隧道' : '开启 SSH 隧道';
+    const tunnelRunning = item.status === 'connected' || item.status === 'connecting' || item.status === 'reconnecting';
+    const tunnelTip = tunnelRunning ? '停止 SSH 隧道' : '开启 SSH 隧道';
     const shellTip = item.host.applied_changes.length ? '移除 Shell 代理' : '应用 Shell 代理';
-    card.innerHTML = `<button class="host-summary" type="button"><strong>${escapeHtml(item.host.name)}</strong><span>${escapeHtml(item.host.username)}@${escapeHtml(item.host.host)}</span><em class="${item.status === 'connected' ? 'online' : ''}">${state}${item.host.applied_changes.length ? ' · Shell 已配置' : ''}</em></button><div class="host-quick-actions"><button type="button" data-action="tunnel" data-tooltip="${tunnelTip}" aria-label="${tunnelTip}" title="${tunnelTip}">${item.status === 'connected' ? '■' : '▶'}</button><button type="button" data-action="ssh" data-tooltip="测试 SSH 连接" aria-label="测试 SSH 连接" title="测试 SSH 连接">SSH</button><button type="button" data-action="proxy" data-tooltip="打开代理延迟测试" aria-label="打开代理延迟测试" title="打开代理延迟测试">⇄</button><button type="button" data-action="shell" data-tooltip="${shellTip}" aria-label="${shellTip}" title="${shellTip}">$</button><button type="button" data-action="env" data-tooltip="复制目标环境变量" aria-label="复制目标环境变量" title="复制目标环境变量">⧉</button><button type="button" data-action="docker" data-tooltip="Docker 配置" aria-label="Docker 配置" title="Docker 配置">▣</button><button type="button" data-action="edit" data-tooltip="编辑主机配置" aria-label="编辑主机配置" title="编辑主机配置">⚙</button></div>`;
+    card.innerHTML = `<button class="host-summary" type="button"><strong>${escapeHtml(item.host.name)}</strong><span>${escapeHtml(item.host.username)}@${escapeHtml(item.host.host)}</span><em class="${item.status === 'connected' ? 'online' : ''}">${state}${item.host.applied_changes.length ? ' · Shell 已配置' : ''}</em></button><div class="host-quick-actions"><button type="button" data-action="tunnel" data-tooltip="${tunnelTip}" aria-label="${tunnelTip}" title="${tunnelTip}">${tunnelRunning ? '■' : '▶'}</button><button type="button" data-action="ssh" data-tooltip="测试 SSH 连接" aria-label="测试 SSH 连接" title="测试 SSH 连接">SSH</button><button type="button" data-action="proxy" data-tooltip="打开代理延迟测试" aria-label="打开代理延迟测试" title="打开代理延迟测试">⇄</button><button type="button" data-action="shell" data-tooltip="${shellTip}" aria-label="${shellTip}" title="${shellTip}">$</button><button type="button" data-action="env" data-tooltip="复制目标环境变量" aria-label="复制目标环境变量" title="复制目标环境变量">⧉</button><button type="button" data-action="docker" data-tooltip="Docker 配置" aria-label="Docker 配置" title="Docker 配置">▣</button><button type="button" data-action="edit" data-tooltip="编辑主机配置" aria-label="编辑主机配置" title="编辑主机配置">⚙</button></div>`;
     card.onclick = async (event) => {
       const action = event.target.closest('[data-action]')?.dataset.action;
       if (!action) return openHost(item, 'operations');
@@ -197,7 +250,7 @@ async function quickAction(item, action) {
   if (action === 'env') return copyProxyEnvironment(item.host);
   if (action === 'edit' || action === 'docker') return openHost(item, action === 'edit' ? 'basic' : 'docker');
   try {
-    if (action === 'tunnel') await invoke(item.status === 'connected' || item.status === 'reconnecting' ? 'stop_tunnel' : 'start_tunnel', { id });
+    if (action === 'tunnel') await invoke(item.status === 'connected' || item.status === 'connecting' || item.status === 'reconnecting' ? 'stop_tunnel' : 'start_tunnel', { id });
     if (action === 'ssh') await invoke('test_ssh', { id });
     if (action === 'proxy') { openHost(item, 'operations'); return; }
     if (action === 'shell') {
@@ -208,7 +261,7 @@ async function quickAction(item, action) {
         await invoke('apply_shell', { id });
       }
     }
-    message(action === 'tunnel' ? (item.status === 'connected' || item.status === 'reconnecting' ? 'SSH 隧道已停止' : 'SSH 隧道已开启') : action === 'ssh' ? 'SSH 连接成功' : action === 'proxy' ? '代理访问测试成功' : item.host.applied_changes.length ? 'Shell 代理配置已移除' : 'Shell 代理配置已应用');
+    message(action === 'tunnel' ? (item.status === 'connected' || item.status === 'connecting' || item.status === 'reconnecting' ? 'SSH 隧道已停止' : 'SSH 隧道已开启') : action === 'ssh' ? 'SSH 连接成功' : action === 'proxy' ? '代理访问测试成功' : item.host.applied_changes.length ? 'Shell 代理配置已移除' : 'Shell 代理配置已应用');
     await refresh();
   } catch (error) { message(String(error), true); }
 }
@@ -271,27 +324,43 @@ $('import-modal').onclick = (event) => { if (event.target === $('import-modal'))
 $('choose-import').onclick = async () => {
   try {
     const path = await invoke('choose_ssh_config');
-    $('import-path').value = path; showImportError('');
+    $('import-path').value = path; $('import-path').oninput();
   } catch (error) { showImportError(String(error)); }
 };
+$('import-path').oninput = () => {
+  scanVersion++; importCandidates = []; renderImportHosts(); showImportError(''); $('scan-import').disabled = false;
+};
 $('scan-import').onclick = async () => {
+  const version = ++scanVersion;
+  importCandidates = []; renderImportHosts();
   showImportError(''); $('scan-import').disabled = true;
   try {
     const preview = await invoke('scan_ssh_config', { path: $('import-path').value.trim() });
+    if (version !== scanVersion) return;
     $('import-path').value = preview.path; importCandidates = preview.hosts; renderImportHosts();
-  } catch (error) { importCandidates = []; renderImportHosts(); showImportError(String(error)); }
+    if (!importCandidates.length) showImportError('未找到具体的 Host 别名');
+  } catch (error) { if (version !== scanVersion) return; showImportError(String(error)); }
   $('scan-import').disabled = false;
 };
-$('import-host-list').onchange = updateImportCount;
-$('import-host-list').oninput = (event) => { if (event.target.matches('.import-proxy-host, .import-proxy-port, .import-remote-port, .import-kind')) updateImportCount(); };
+$('import-remote-port').oninput = updateImportCount;
+$('import-host-list').oninput = ({target}) => {
+  if (target.matches('.import-remote-port')) target.dataset.fixed = 'true';
+  updateImportCount();
+};
+for (const id of ['import-proxy-kind','import-proxy-host','import-proxy-port']) {
+  $(id).oninput = () => selectImportProxy({proxy: importProxy()});
+}
 $('detected-proxies').onclick = (event) => { const button = event.target.closest('[data-proxy-index]'); if (button) selectImportProxy(detectedProxies[Number(button.dataset.proxyIndex)], button); };
 $('confirm-import').onclick = async () => {
-  const selected = [...document.querySelectorAll('#import-host-list input:checked')].map(input => importCandidates[Number(input.dataset.importIndex)]);
+  $('confirm-import').disabled = true;
   try {
     const items = [...document.querySelectorAll('#import-host-list input[data-import-index]:checked')].map(input => importItem(Number(input.dataset.importIndex)));
     const result = await invoke('import_ssh_hosts', { items });
-    closeImport(); await refresh(); message(`已导入 ${result.imported} 台主机，跳过 ${result.skipped} 台`);
-  } catch (error) { showImportError(String(error)); }
+    closeImport(); await refresh();
+    const current = hosts.find(item => item.host.id === selectedId);
+    if (current && items.some(item => item.candidate.existing_id === selectedId)) edit(current, activeTab);
+    message(`已导入 ${result.imported} 台主机，跳过 ${result.skipped} 台`);
+  } catch (error) { showImportError(String(error)); updateImportCount(); }
 };
 $('home-button').onclick = async () => { if (await canSwitch()) setTab('overview'); };
 tabs.forEach(tab => {
@@ -316,11 +385,18 @@ $('refresh-connections').onclick = refresh;
 $('connection-list').onclick = (event) => {
   const row = event.target.closest('[data-connection-id]');
   const item = hosts.find(entry => entry.host.id === row?.dataset.connectionId);
+  const stream = event.target.closest('[data-stream-id]');
+  if (stream && item) {
+    event.stopPropagation();
+    invoke('close_stream', { id: item.host.id, stream: Number(stream.dataset.streamId) }).then(refresh).catch(error => message(String(error), true));
+    return;
+  }
   if (item) openHost(item, 'operations');
 };
 $('stop-all-connections').onclick = async () => {
-  const running = hosts.filter(item => item.status === 'connected' || item.status === 'reconnecting');
+  const running = hosts.filter(item => item.status === 'connected' || item.status === 'connecting' || item.status === 'reconnecting');
   if (!running.length) return message('没有运行中的 SSH 隧道');
+  if (!await confirmAction('停止全部 SSH 隧道？', `将停止当前 ${running.length} 条隧道及其 TCP 转发连接。`, '停止全部')) return;
   for (const item of running) {
     try { await invoke('stop_tunnel', { id: item.host.id }); } catch (error) { message(String(error), true); return; }
   }
@@ -368,17 +444,21 @@ async function runProxyTest(test) {
   const key = `${hostId}:${test.id}`;
   if (proxyInFlight.has(key)) return;
   proxyInFlight.add(key);
-  proxyResults[test.id] = '测试中…'; renderProxyTestResults(hosts.find(item => item.host.id === hostId)?.host.proxy_tests || []);
+  proxyResults.set(key, '测试中…'); renderProxyTestResults(hosts.find(item => item.host.id === hostId)?.host.proxy_tests || []);
   try {
     const result = await invoke('test_proxy_target', { id: hostId, target: test });
-    if (selectedId === hostId) proxyResults[test.id] = `${result.latency_ms} ms`;
-  } catch (error) { proxyResults[test.id] = '失败'; message(String(error), true); }
+    proxyResults.set(key, `${result.latency_ms} ms`);
+  } catch (error) { proxyResults.set(key, '失败'); if (selectedId === hostId) message(String(error), true); }
   proxyInFlight.delete(key);
   renderProxyTestResults(hosts.find(item => item.host.id === selectedId)?.host.proxy_tests || []);
 }
 $('test-all-proxy').onclick = async () => {
-  const tests = hosts.find(item => item.host.id === selectedId)?.host.proxy_tests || [];
-  for (const test of tests) await runProxyTest(test);
+  const id = selectedId;
+  const tests = hosts.find(item => item.host.id === id)?.host.proxy_tests || [];
+  for (const test of tests) {
+    if (selectedId !== id) break;
+    await runProxyTest(test);
+  }
 };
 $('start').onclick = async () => { try { await invoke('start_tunnel', { id: selectedId }); message('SSH 隧道已开启'); await refresh(); } catch (error) { message(String(error), true); } };
 $('stop').onclick = async () => { try { await invoke('stop_tunnel', { id: selectedId }); message('SSH 隧道已停止'); await refresh(); } catch (error) { message(String(error), true); } };

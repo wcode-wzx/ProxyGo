@@ -1,3 +1,4 @@
+mod relay;
 mod tunnel;
 
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use std::{
 use tauri::{Manager, State};
 use tunnel::{Status, Tunnel};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 enum ProxyKind {
     #[default]
@@ -25,7 +26,7 @@ enum ProxyKind {
     Socks5,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 struct LocalProxy {
     kind: ProxyKind,
     host: String,
@@ -60,7 +61,7 @@ struct SshHostCandidate {
     proxy_jump: Option<String>,
     ssh_config: String,
     warning: Option<String>,
-    existing: bool,
+    existing_id: Option<String>,
     importable: bool,
 }
 
@@ -119,6 +120,8 @@ struct HostConfig {
     #[serde(default)]
     ssh_config: Option<String>,
     #[serde(default)]
+    ssh_alias: Option<String>,
+    #[serde(default)]
     proxy_jump: Option<String>,
     #[serde(default)]
     docker_registry_mirrors: Vec<String>,
@@ -144,6 +147,12 @@ struct HostSummary {
     status: Status,
     retry_in: Option<u64>,
     error: Option<String>,
+    connected_at: Option<u64>,
+    disconnected_at: Option<u64>,
+    reconnect_count: u32,
+    last_error: Option<String>,
+    traffic: Option<relay::Snapshot>,
+    history: Vec<tunnel::Session>,
 }
 
 struct AppState {
@@ -449,9 +458,16 @@ fn ssh_config_warnings(path: &Path) -> Result<Vec<String>, String> {
     Ok(warnings)
 }
 
-fn ssh_config_values(path: &PathBuf, alias: &str) -> Result<SshHostCandidate, String> {
+fn ssh_config_values(
+    path: &Path,
+    alias: &str,
+    mut warnings: Vec<String>,
+) -> Result<SshHostCandidate, String> {
+    if !valid_ssh_field(alias) {
+        return Err("SSH 别名包含不支持的字符".into());
+    }
     let mut command = Command::new("ssh");
-    command.args(["-G", "-F"]).arg(path).arg(alias);
+    command.args(["-G", "-F"]).arg(path).arg("--").arg(alias);
     let output = run_command(&mut command, "解析 SSH config")?;
     let mut values: HashMap<&str, Vec<String>> = HashMap::new();
     for line in output.lines() {
@@ -474,7 +490,7 @@ fn ssh_config_values(path: &PathBuf, alias: &str) -> Result<SshHostCandidate, St
         .and_then(|values| values.first())
         .filter(|value| !value.is_empty() && value.as_str() != "none")
         .cloned()
-        .unwrap_or_default();
+        .ok_or_else(|| format!("主机 {alias} 没有有效的 User"))?;
     let port = values
         .get("port")
         .and_then(|values| values.first())
@@ -493,7 +509,6 @@ fn ssh_config_values(path: &PathBuf, alias: &str) -> Result<SshHostCandidate, St
         .and_then(|values| values.first())
         .filter(|value| !value.is_empty() && value.as_str() != "none")
         .cloned();
-    let mut warnings = ssh_config_warnings(path)?;
     if identity_files.len() > 1 {
         warnings.push(format!(
             "此主机配置了 {} 个 IdentityFile，导入首个路径：{}",
@@ -520,7 +535,7 @@ fn ssh_config_values(path: &PathBuf, alias: &str) -> Result<SshHostCandidate, St
         proxy_jump,
         ssh_config: path.to_string_lossy().into_owned(),
         warning,
-        existing: false,
+        existing_id: None,
         importable: true,
     })
 }
@@ -715,9 +730,17 @@ fn detect_local_proxies() -> Vec<DetectedProxy> {
             }
         }
     }
-    proxies.sort_by(|left, right| left.source.cmp(&right.source));
-    proxies.dedup_by(|left, right| left.proxy == right.proxy);
+    let mut seen = HashSet::new();
+    proxies.retain(|item| seen.insert(item.proxy.clone()));
     proxies
+}
+
+fn valid_ssh_field(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-:".contains(c))
 }
 
 fn validate_host(host: &HostConfig) -> Result<(), String> {
@@ -737,13 +760,14 @@ fn validate_host(host: &HostConfig) -> Result<(), String> {
     if host.port == 0 || host.remote_port == 0 || host.local_proxy.port == 0 {
         return Err("端口必须在 1-65535 范围内".into());
     }
-    if [&host.username, &host.host].iter().any(|field| {
-        field.starts_with('-')
-            || field
-                .chars()
-                .any(|c| !(c.is_ascii_alphanumeric() || "._-:".contains(c)))
-    }) {
-        return Err("请分别填写有效的 SSH 用户名和主机地址".into());
+    if !valid_ssh_field(&host.username)
+        || !valid_ssh_field(&host.host)
+        || host
+            .ssh_alias
+            .as_deref()
+            .is_some_and(|alias| !valid_ssh_field(alias))
+    {
+        return Err("请填写有效的 SSH 用户名、主机地址和别名".into());
     }
     if host.local_proxy.host.is_empty()
         || host
@@ -814,7 +838,11 @@ fn validate_host(host: &HostConfig) -> Result<(), String> {
 }
 
 fn target(host: &HostConfig) -> String {
-    format!("{}@{}", host.username, host.host)
+    format!(
+        "{}@{}",
+        host.username,
+        host.ssh_alias.as_ref().unwrap_or(&host.host)
+    )
 }
 
 fn tunnel_config_changed(old: &HostConfig, new: &HostConfig) -> bool {
@@ -823,6 +851,7 @@ fn tunnel_config_changed(old: &HostConfig, new: &HostConfig) -> bool {
         || old.username != new.username
         || old.identity_file != new.identity_file
         || old.ssh_config != new.ssh_config
+        || old.ssh_alias != new.ssh_alias
         || old.proxy_jump != new.proxy_jump
         || old.local_proxy != new.local_proxy
         || old.remote_port != new.remote_port
@@ -841,6 +870,9 @@ fn ssh_base_args(host: &HostConfig) -> Vec<String> {
         "-p".into(),
         host.port.to_string(),
     ];
+    if host.ssh_alias.is_some() {
+        args.extend(["-o".into(), format!("HostName={}", host.host)]);
+    }
     if let Some(identity) = &host.identity_file {
         args.push("-i".into());
         args.push(expand_home(identity).to_string_lossy().into_owned());
@@ -1077,9 +1109,17 @@ fn list_hosts(state: State<'_, AppState>) -> Result<Vec<HostSummary>, String> {
         .map(|host| {
             let tunnel = tunnels.get(&host.id);
             HostSummary {
-                status: tunnel.map_or(Status::Stopped, |item| item.status),
+                status: tunnel.map_or(Status::NeverConnected, |item| item.status),
                 retry_in: tunnel.and_then(|item| item.retry_in(Instant::now())),
                 error: tunnel.and_then(|item| item.error.clone()),
+                connected_at: tunnel.and_then(|item| item.connected_at),
+                disconnected_at: tunnel.and_then(|item| item.disconnected_at),
+                reconnect_count: tunnel.map_or(0, |item| item.reconnect_count),
+                last_error: tunnel.and_then(|item| item.last_error.clone()),
+                traffic: tunnel.map(|item| item.traffic.snapshot()),
+                history: tunnel
+                    .map(|item| item.history.iter().cloned().collect())
+                    .unwrap_or_default(),
                 host,
             }
         })
@@ -1087,7 +1127,7 @@ fn list_hosts(state: State<'_, AppState>) -> Result<Vec<HostSummary>, String> {
 }
 
 #[tauri::command]
-fn scan_ssh_config(
+async fn scan_ssh_config(
     path: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SshImportPreview, String> {
@@ -1095,9 +1135,28 @@ fn scan_ssh_config(
         .filter(|value| !value.trim().is_empty())
         .map(|value| expand_home(&value))
         .unwrap_or_else(default_ssh_config_path);
+    let mut preview = tauri::async_runtime::spawn_blocking(move || scan_candidates(&path))
+        .await
+        .map_err(|e| e.to_string())??;
+    let config = state.config.lock().map_err(|_| "配置锁已损坏")?;
+    for candidate in &mut preview.hosts {
+        candidate.existing_id =
+            matching_host(&config.hosts, &candidate.alias).map(|host| host.id.clone());
+    }
+    Ok(preview)
+}
+
+fn matching_host<'a>(hosts: &'a [HostConfig], alias: &str) -> Option<&'a HostConfig> {
+    hosts
+        .iter()
+        .find(|host| host.ssh_alias.as_deref().unwrap_or(&host.name) == alias)
+}
+
+fn scan_candidates(path: &Path) -> Result<SshImportPreview, String> {
     let mut hosts = Vec::new();
-    for alias in ssh_config_aliases(&path)? {
-        match ssh_config_values(&path, &alias) {
+    let warnings = ssh_config_warnings(path)?;
+    for alias in ssh_config_aliases(path)? {
+        match ssh_config_values(path, &alias, warnings.clone()) {
             Ok(candidate) => hosts.push(candidate),
             Err(error) => hosts.push(SshHostCandidate {
                 alias,
@@ -1108,21 +1167,10 @@ fn scan_ssh_config(
                 proxy_jump: None,
                 ssh_config: path.to_string_lossy().into_owned(),
                 warning: Some(error),
-                existing: false,
+                existing_id: None,
                 importable: false,
             }),
         }
-    }
-    let config = state
-        .config
-        .lock()
-        .map_err(|_| "配置锁已损坏".to_string())?;
-    for candidate in &mut hosts {
-        let id = imported_host_id(&candidate.alias);
-        candidate.existing = config
-            .hosts
-            .iter()
-            .any(|host| host.name == candidate.alias || host.id == id);
     }
     Ok(SshImportPreview {
         path: path.to_string_lossy().into_owned(),
@@ -1130,12 +1178,12 @@ fn scan_ssh_config(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn detect_proxies() -> Vec<DetectedProxy> {
     detect_local_proxies()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn choose_ssh_config() -> Result<String, String> {
     if !cfg!(target_os = "macos") {
         return Err("当前平台暂不支持原生文件选择，请手动填写 SSH config 路径".into());
@@ -1151,18 +1199,20 @@ fn import_ssh_hosts(
     items: Vec<SshImportItem>,
     state: State<'_, AppState>,
 ) -> Result<ImportResult, String> {
+    import_batch(items, &state)
+}
+
+fn import_batch(items: Vec<SshImportItem>, state: &AppState) -> Result<ImportResult, String> {
     if items.is_empty() {
         return Err("请至少选择一台 SSH 主机".into());
     }
-    let mut config = state
+    let mut saved = state
         .config
         .lock()
         .map_err(|_| "配置锁已损坏".to_string())?;
-    let mut used_ports = config
-        .hosts
-        .iter()
-        .map(|host| host.remote_port)
-        .collect::<HashSet<_>>();
+    let tunnels = state.tunnels.lock().map_err(|_| "隧道锁已损坏")?;
+    let mut config = saved.clone();
+    let mut changed = HashSet::new();
     let mut imported = 0;
     let mut skipped = 0;
     for item in items {
@@ -1171,18 +1221,28 @@ fn import_ssh_hosts(
             skipped += 1;
             continue;
         }
-        let id = imported_host_id(&candidate.alias);
-        let existing_index = config
-            .hosts
-            .iter()
-            .position(|host| host.name == candidate.alias || host.id == id);
-        if existing_index.is_some() && !item.overwrite {
+        let existing = matching_host(&saved.hosts, &candidate.alias);
+        if existing.is_some() && !item.overwrite {
             skipped += 1;
             continue;
         }
-        let host = HostConfig {
+        if candidate.existing_id.as_deref() != existing.map(|h| h.id.as_str())
+            || item.overwrite != existing.is_some()
+        {
+            return Err(format!("主机 {} 已变化，请重新扫描", candidate.alias));
+        }
+        let id = existing
+            .map(|h| h.id.clone())
+            .unwrap_or_else(|| imported_host_id(&candidate.alias));
+        if !changed.insert(id.clone())
+            || (existing.is_none() && saved.hosts.iter().any(|h| h.id == id))
+        {
+            return Err(format!("主机 {} 的 ID 冲突，请检查别名", candidate.alias));
+        }
+        let mut host = HostConfig {
             id,
-            name: candidate.alias,
+            name: candidate.alias.clone(),
+            ssh_alias: Some(candidate.alias),
             host: candidate.hostname,
             port: candidate.port,
             username: candidate.username,
@@ -1196,52 +1256,51 @@ fn import_ssh_hosts(
             applied_changes: Vec::new(),
             proxy_tests: default_proxy_tests(),
         };
+        if let Some(old) = existing {
+            host.name.clone_from(&old.name);
+            host.auto_reconnect = old.auto_reconnect;
+            host.applied_changes.clone_from(&old.applied_changes);
+            host.proxy_tests.clone_from(&old.proxy_tests);
+            host.docker_registry_mirrors
+                .clone_from(&old.docker_registry_mirrors);
+            if tunnel_config_changed(old, &host) {
+                if tunnels
+                    .get(&old.id)
+                    .is_some_and(|t| t.status != Status::Stopped)
+                {
+                    return Err(format!("请先停止主机 {} 的隧道", host.name));
+                }
+                if !old.applied_changes.is_empty() {
+                    return Err(format!("请先恢复主机 {} 已应用的远程配置", host.name));
+                }
+            }
+        }
         validate_host(&host)?;
-        if let Some(index) = existing_index {
-            let old = config.hosts[index].clone();
-            let mut updated = host;
-            updated.id = old.id.clone();
-            updated.applied_changes = old.applied_changes.clone();
-            updated.proxy_tests = old.proxy_tests.clone();
-            updated.docker_registry_mirrors = old.docker_registry_mirrors.clone();
-            if config.hosts.iter().enumerate().any(|(other_index, other)| {
-                other_index != index && other.remote_port == updated.remote_port
-            }) {
-                return Err(format!(
-                    "远程监听端口 {} 已被其他主机占用",
-                    updated.remote_port
-                ));
-            }
-            let mut tunnels = state
-                .tunnels
-                .lock()
-                .map_err(|_| "隧道锁已损坏".to_string())?;
-            if tunnels.get(&old.id).is_some_and(|tunnel| {
-                tunnel.status != Status::Stopped && tunnel_config_changed(&old, &updated)
-            }) {
-                return Err(format!(
-                    "主机 {} 的隧道正在运行，请先停止后再更新",
-                    updated.name
-                ));
-            }
-            if let Some(tunnel) = tunnels.get_mut(&old.id) {
-                tunnel.host = updated.clone();
-            }
-            config.hosts[index] = updated;
+        if let Some(entry) = config.hosts.iter_mut().find(|h| h.id == host.id) {
+            *entry = host;
         } else {
-            if !used_ports.insert(host.remote_port) {
-                return Err(format!("远程监听端口 {} 已被占用", host.remote_port));
-            }
             config.hosts.push(host);
         }
         imported += 1;
     }
-    state.save_config(&config)?;
+    for host in config.hosts.iter().filter(|h| changed.contains(&h.id)) {
+        if config
+            .hosts
+            .iter()
+            .any(|h| h.id != host.id && h.remote_port == host.remote_port)
+        {
+            return Err(format!("远程监听端口 {} 已被占用", host.remote_port));
+        }
+    }
+    if imported > 0 {
+        state.save_config(&config)?;
+        *saved = config;
+    }
     Ok(ImportResult { imported, skipped })
 }
 
 #[tauri::command]
-fn save_host(host: HostConfig, state: State<'_, AppState>) -> Result<(), String> {
+fn save_host(mut host: HostConfig, state: State<'_, AppState>) -> Result<(), String> {
     validate_host(&host)?;
     let mut config = state
         .config
@@ -1249,6 +1308,9 @@ fn save_host(host: HostConfig, state: State<'_, AppState>) -> Result<(), String>
         .map_err(|_| "配置锁已损坏".to_string())?;
     if let Some(existing) = config.hosts.iter_mut().find(|item| item.id == host.id) {
         let old = existing.clone();
+        if host.ssh_config == existing.ssh_config {
+            host.ssh_alias.clone_from(&existing.ssh_alias);
+        }
         let mut tunnels = state
             .tunnels
             .lock()
@@ -1266,7 +1328,7 @@ fn save_host(host: HostConfig, state: State<'_, AppState>) -> Result<(), String>
         }
         if let Some(tunnel) = tunnels.get_mut(&updated.id) {
             tunnel.host = updated.clone();
-            if !updated.auto_reconnect && tunnel.child.is_none() {
+            if !updated.auto_reconnect && tunnel.status == Status::Reconnecting {
                 tunnel.status = Status::Stopped;
                 tunnel.error = Some("自动重连已关闭".into());
             }
@@ -1298,12 +1360,10 @@ fn delete_host(id: String, state: State<'_, AppState>) -> Result<(), String> {
         .tunnels
         .lock()
         .map_err(|_| "隧道锁已损坏".to_string())?;
-    if let Some(mut tunnel) = tunnels.remove(&id) {
-        if let Some(mut child) = tunnel.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    if let Some(tunnel) = tunnels.get_mut(&id) {
+        tunnel.stop()?;
     }
+    tunnels.remove(&id);
     drop(tunnels);
     let mut config = state
         .config
@@ -1321,14 +1381,21 @@ fn start_tunnel(id: String, state: State<'_, AppState>) -> Result<(), String> {
         .tunnels
         .lock()
         .map_err(|_| "隧道锁已损坏".to_string())?;
-    if let Some(tunnel) = tunnels.get(&id) {
-        if tunnel.status == Status::Connected {
-            return Ok(());
-        }
-    }
-    tunnels.remove(&id);
-    tunnels.insert(id, Tunnel::connect(host)?);
-    Ok(())
+    let tunnel = tunnels
+        .entry(id)
+        .or_insert_with(|| Tunnel::new(host.clone()));
+    tunnel.host = host;
+    tunnel.start()
+}
+
+#[tauri::command]
+fn close_stream(id: String, stream: u64, state: State<'_, AppState>) -> Result<(), String> {
+    let tunnels = state.tunnels.lock().map_err(|_| "隧道锁已损坏")?;
+    tunnels
+        .get(&id)
+        .ok_or("隧道不存在")?
+        .traffic
+        .disconnect(stream)
 }
 
 #[tauri::command]
@@ -1337,21 +1404,19 @@ fn stop_tunnel(id: String, state: State<'_, AppState>) -> Result<(), String> {
         .tunnels
         .lock()
         .map_err(|_| "隧道锁已损坏".to_string())?;
-    if let Some(mut tunnel) = tunnels.remove(&id) {
-        if let Some(mut child) = tunnel.child.take() {
-            child
-                .kill()
-                .map_err(|e| format!("停止 SSH 隧道失败: {e}"))?;
-            let _ = child.wait();
-        }
+    if let Some(tunnel) = tunnels.get_mut(&id) {
+        tunnel.stop()?;
     }
     Ok(())
 }
 
 #[tauri::command]
-fn test_ssh(id: String, state: State<'_, AppState>) -> Result<String, String> {
+async fn test_ssh(id: String, state: State<'_, AppState>) -> Result<String, String> {
     let host = get_host(&state, &id)?;
-    run_ssh(&host, &["true"], None).map(|_| "SSH 连接成功".into())
+    tauri::async_runtime::spawn_blocking(move || run_ssh(&host, &["true"], None))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok("SSH 连接成功".into())
 }
 
 #[derive(Debug, Serialize)]
@@ -1360,12 +1425,18 @@ struct ProxyTestResult {
 }
 
 #[tauri::command]
-fn test_proxy_target(
+async fn test_proxy_target(
     id: String,
     target: ProxyTestTarget,
     state: State<'_, AppState>,
 ) -> Result<ProxyTestResult, String> {
     let host = get_host(&state, &id)?;
+    tauri::async_runtime::spawn_blocking(move || probe_proxy(host, target))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn probe_proxy(host: HostConfig, target: ProxyTestTarget) -> Result<ProxyTestResult, String> {
     validate_host(&host)?;
     validate_host(&HostConfig {
         proxy_tests: vec![target.clone()],
@@ -1396,14 +1467,14 @@ fn test_proxy_target(
 }
 
 #[tauri::command]
-fn test_proxy(id: String, state: State<'_, AppState>) -> Result<String, String> {
+async fn test_proxy(id: String, state: State<'_, AppState>) -> Result<String, String> {
     let host = get_host(&state, &id)?;
     let target = host
         .proxy_tests
         .first()
         .cloned()
         .ok_or("没有配置代理测试目标")?;
-    let result = test_proxy_target(id, target, state)?;
+    let result = test_proxy_target(id, target, state).await?;
     Ok(format!("代理访问成功，延迟 {} ms", result.latency_ms))
 }
 
@@ -1510,6 +1581,7 @@ fn main() {
             delete_host,
             start_tunnel,
             stop_tunnel,
+            close_stream,
             test_ssh,
             test_proxy,
             test_proxy_target,
@@ -1553,6 +1625,7 @@ mod tests {
             username: "dev".into(),
             identity_file: None,
             ssh_config: None,
+            ssh_alias: None,
             proxy_jump: None,
             docker_registry_mirrors: Vec::new(),
             local_proxy: LocalProxy {
@@ -1623,6 +1696,69 @@ mod tests {
     }
 
     #[test]
+    fn batch_import_is_atomic_and_preserves_alias_and_preferences() {
+        let root = std::env::temp_dir().join(now_id("proxygo-batch"));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("config");
+        fs::write(&path, "Host work\n HostName server.example.com\n User dev\n ProxyCommand false\nHost second\n HostName other.example.com\n").unwrap();
+        let state = AppState {
+            config_path: root.join("config.json"),
+            config: Mutex::new(AppConfig {
+                version: 1,
+                hosts: vec![],
+            }),
+            tunnels: Mutex::default(),
+            monitor_running: AtomicBool::new(false),
+        };
+        let item = |alias, remote_port| SshImportItem {
+            candidate: ssh_config_values(&path, alias, vec![]).unwrap(),
+            proxy: host().local_proxy,
+            remote_port,
+            overwrite: false,
+        };
+        let mut first = item("work", 18080);
+        let second = item("second", 18080);
+        assert!(import_batch(vec![first.clone(), second.clone()], &state).is_err());
+        assert!(state.config.lock().unwrap().hosts.is_empty());
+        assert!(!state.config_path.exists());
+        fs::create_dir(&state.config_path).unwrap();
+        assert!(import_batch(vec![first.clone()], &state).is_err());
+        assert!(state.config.lock().unwrap().hosts.is_empty());
+        fs::remove_dir(&state.config_path).unwrap();
+        import_batch(vec![first.clone()], &state).unwrap();
+        assert_eq!(
+            import_batch(vec![first.clone()], &state).unwrap().skipped,
+            1
+        );
+        {
+            let mut cfg = state.config.lock().unwrap();
+            let current = &mut cfg.hosts[0];
+            current.name = "renamed".into();
+            current.auto_reconnect = false;
+            first.candidate.existing_id = Some(current.id.clone());
+            first.overwrite = true;
+            first.remote_port = 18081;
+            let values = run_command(
+                Command::new("ssh")
+                    .arg("-G")
+                    .args(ssh_base_args(current))
+                    .arg(target(current)),
+                "测试别名",
+            )
+            .unwrap();
+            assert!(values.contains("proxycommand false"));
+        }
+        import_batch(vec![second, first], &state).unwrap();
+        let cfg: AppConfig =
+            serde_json::from_slice(&fs::read(&state.config_path).unwrap()).unwrap();
+        assert_eq!(cfg.hosts[0].name, "renamed");
+        assert!(!cfg.hosts[0].auto_reconnect);
+        assert_eq!(cfg.hosts[0].remote_port, 18081);
+        assert_eq!(cfg.hosts[1].remote_port, 18080);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn ssh_alias_parser_ignores_patterns_and_comments() {
         let path = std::env::temp_dir().join(now_id("proxygo-ssh-config"));
         fs::write(
@@ -1677,7 +1813,7 @@ mod tests {
             "Host dev\n  HostName 192.0.2.10\n  User deploy\n  IdentityFile ~/.ssh/first\n  IdentityFile ~/.ssh/second\n",
         )
         .expect("写入 IdentityFile 测试配置失败");
-        let candidate = ssh_config_values(&path, "dev").expect("解析 IdentityFile 失败");
+        let candidate = ssh_config_values(&path, "dev", vec![]).expect("解析 IdentityFile 失败");
         fs::remove_file(path).ok();
         assert_eq!(candidate.identity_file.as_deref(), Some("~/.ssh/first"));
         assert!(candidate
