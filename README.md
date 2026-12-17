@@ -10,6 +10,20 @@
 
 ProxyGo 是一个 Rust + Tauri 2 桌面工具，把本机的 HTTP、HTTPS 或 SOCKS5 代理通过 SSH 反向隧道带到远程服务器。你只需要在界面中管理主机和隧道，ProxyGo 会处理远程端口、Shell 环境变量、代理连通性测试和 Docker 配置。
 
+## 界面预览
+
+### 首页
+
+主机列表、快捷操作和工作台入口集中在左侧，右侧保留清晰的欢迎引导。
+
+![ProxyGo 首页](docs/首页.png)
+
+### 操作页
+
+在操作页可以管理 SSH 隧道、Shell 代理，并测试 Google、GitHub 或自定义目标的代理延迟。
+
+![ProxyGo 操作页](docs/操作页.png)
+
 ## 它解决什么问题
 
 - **不再手动改 `.bashrc`**：ProxyGo 使用独立标记块写入代理变量，不覆盖用户已有内容。
