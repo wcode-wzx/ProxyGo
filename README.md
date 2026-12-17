@@ -10,6 +10,14 @@
 
 ProxyGo 是一个 Rust + Tauri 2 桌面工具，把本机的 HTTP、HTTPS 或 SOCKS5 代理通过 SSH 反向隧道带到远程服务器。你只需要在界面中管理主机和隧道，ProxyGo 会处理远程端口、Shell 环境变量、代理连通性测试和 Docker 配置。
 
+## 桌面安装包
+
+在 [GitHub Actions 构建记录](https://github.com/wcode-wzx/ProxyGo/actions/workflows/desktop-build.yml) 选择成功的构建，下载对应平台的工件并解压。每份工件包含安装包和 `SHA256SUMS.txt`，保留 90 天。工作流只上传构建产物，不创建 GitHub Release。
+
+- **macOS** · `ProxyGo-macOS-universal` 包含兼容 Apple Silicon 和 Intel 的 DMG。打开映像，将 ProxyGo 拖入“应用程序”。应用使用临时签名，未进行 Apple 公证。
+- **Windows** · `ProxyGo-Windows-x64` 包含当前用户安装的 NSIS 程序，支持简体中文和英文。安装包未使用发布者证书签名。
+- 两个平台都需要系统能运行 `ssh`。切换到安装版前，请先从托盘退出正在运行的开发版。如已开启登录自启，请在安装版中重新设置。
+
 ## 界面预览
 
 ### 首页
@@ -147,7 +155,22 @@ cargo install tauri-cli --version '^2'
 cargo tauri dev
 ```
 
-常用检查：
+### 构建安装包
+
+推送主分支的应用代码或手动运行 `Desktop installers` 会触发双平台构建。macOS 会验证映像、签名和两种 CPU 架构，Windows 会执行静默安装并检查应用架构。也可以在对应系统上使用与 CI 一致的 Tauri CLI。
+
+```bash
+# macOS，使用 rustup 管理的 Rust 工具链
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+CI=true npx --yes @tauri-apps/cli@2.13.1 build --ci --target universal-apple-darwin --bundles app,dmg -- --locked
+
+# Windows x64，在 PowerShell 中运行
+npx --yes "@tauri-apps/cli@2.13.1" build --ci --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+```
+
+产物在 `target/<目标平台>/release/bundle/` 中。macOS 仅需当前架构时可省略 `--target universal-apple-darwin`，输出目录为 `target/release/bundle/`。
+
+### 常用检查
 
 ```bash
 cargo fmt --all -- --check

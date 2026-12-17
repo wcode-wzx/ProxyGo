@@ -1,0 +1,99 @@
+name: Desktop installers
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/desktop-build.yml'
+      - '.gitattributes'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'tauri*.conf.json'
+      - 'icons/**'
+      - 'src/**'
+      - 'web/**'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS-universal
+            runner: macos-latest
+            target: universal-apple-darwin
+            bundles: app,dmg
+          - platform: Windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Set up Rust and check frontend
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          node --check web/app.js
+      - name: Add both Mac architectures
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build the installer
+        run: npx --yes @tauri-apps/cli@2.13.1 build --ci --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} -- --locked
+        shell: bash
+      - name: Check the DMG, app signature and both architectures
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=target/universal-apple-darwin/release/bundle
+          dmg=("$bundle"/dmg/*.dmg)
+          test "${#dmg[@]}" -eq 1
+          hdiutil verify "${dmg[0]}"
+          mount=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "${dmg[0]}"
+          trap 'hdiutil detach "$mount"' EXIT
+          codesign --verify --deep --strict "$mount/ProxyGo.app"
+          lipo "$mount/ProxyGo.app/Contents/MacOS/proxygo" -verify_arch arm64 x86_64
+          mkdir installers
+          cp "${dmg[0]}" installers/
+          cd installers
+          shasum -a 256 *.dmg > SHA256SUMS.txt
+      - name: Check unattended installation and x64 executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = @(Get-ChildItem 'target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe')
+          if ($setup.Count -ne 1) { throw "Expected one NSIS installer" }
+          $dir = Join-Path $env:RUNNER_TEMP 'ProxyGo-Test'
+          $install = Start-Process -FilePath $setup[0].FullName -ArgumentList "/S /D=$dir" -PassThru -Wait
+          if ($install.ExitCode -ne 0) { throw "Installer returned $($install.ExitCode)" }
+          $bytes = [IO.File]::ReadAllBytes((Join-Path $dir 'proxygo.exe'))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664) { throw 'Expected an x64 executable' }
+          New-Item -ItemType Directory -Path installers | Out-Null
+          Copy-Item $setup[0].FullName installers/
+          $hash = (Get-FileHash $setup[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($setup[0].Name)" | Set-Content installers/SHA256SUMS.txt -Encoding ascii
+      - name: Retain installer and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ProxyGo-${{ matrix.platform }}
+          path: installers/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90

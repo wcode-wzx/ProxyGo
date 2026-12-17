@@ -1,4 +1,5 @@
 use crate::{
+    desktop_command,
     relay::{Relay, Traffic},
     ssh_base_args, target, HostConfig,
 };
@@ -6,7 +7,7 @@ use serde::Serialize;
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -220,7 +221,7 @@ fn spawn(host: &HostConfig, port: u16, feedback: Arc<Mutex<Feedback>>) -> Result
         "remote forward success for: listen 127.0.0.1:{},",
         host.remote_port
     );
-    let mut command = Command::new("ssh");
+    let mut command = desktop_command("ssh");
     command
         .args(ssh_base_args(host))
         .args([

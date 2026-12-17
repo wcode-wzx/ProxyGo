@@ -1,0 +1,6 @@
+# Embedded remote scripts must use Unix line endings even on Windows runners.
+*.rs text eol=lf
+*.sh text eol=lf
+*.bash text eol=lf
+*.icns binary
+*.ico binary

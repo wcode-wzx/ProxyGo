@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod desktop;
 mod ports;
 mod relay;
@@ -346,6 +348,22 @@ fn default_ssh_config_path() -> PathBuf {
         .join(".ssh/config")
 }
 
+fn desktop_command(program: &str) -> Command {
+    let command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = command;
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        command
+    }
+}
+
 fn run_command(command: &mut Command, label: &str) -> Result<String, String> {
     let output = command
         .output()
@@ -558,7 +576,7 @@ fn ssh_config_values(
     if !valid_ssh_field(alias) {
         return Err("SSH 别名包含不支持的字符".into());
     }
-    let mut command = Command::new("ssh");
+    let mut command = desktop_command("ssh");
     command.args(["-G", "-F"]).arg(path).arg("--").arg(alias);
     let output = run_command(&mut command, "解析 SSH config")?;
     let mut values: HashMap<&str, Vec<String>> = HashMap::new();
@@ -784,7 +802,7 @@ fn detect_local_proxies() -> Vec<DetectedProxy> {
         }
     }
     if cfg!(target_os = "windows") {
-        let mut command = Command::new("reg");
+        let mut command = desktop_command("reg");
         command.args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
@@ -991,7 +1009,7 @@ fn run_ssh_with_timeout(
     timeout: Duration,
 ) -> Result<String, String> {
     validate_host(host)?;
-    let mut command = Command::new("ssh");
+    let mut command = desktop_command("ssh");
     command
         .args(ssh_base_args(host))
         .arg(target(host))
