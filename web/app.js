@@ -13,13 +13,18 @@ const message = (text, error = false) => { $('message-text').textContent = text;
 function escapeHtml(text) { const div = document.createElement('div'); div.textContent = text; return div.innerHTML; }
 function importProxy() { return { kind: $('import-proxy-kind').value, host: $('import-proxy-host').value.trim(), port: Number($('import-proxy-port').value) }; }
 function showImportError(text) { $('import-error').textContent = text; $('import-error').hidden = !text; }
+function importItem(index) {
+  const row = document.querySelector(`[data-import-index="${index}"]`)?.closest('.import-host-row');
+  const candidate = importCandidates[index];
+  return { candidate, proxy: { kind: row.querySelector('.import-kind').value, host: row.querySelector('.import-proxy-host').value.trim(), port: Number(row.querySelector('.import-proxy-port').value) }, remote_port: Number(row.querySelector('.import-remote-port').value), overwrite: row.querySelector('.import-overwrite')?.checked || false };
+}
 function updateImportCount() {
   const selected = document.querySelectorAll('#import-host-list input:checked').length;
   $('import-count').textContent = importCandidates.length ? `已选择 ${selected} / ${importCandidates.length} 台主机` : '尚未扫描主机';
   $('confirm-import').disabled = !selected || !importCandidates.length;
 }
 function renderImportHosts() {
-  $('import-host-list').innerHTML = importCandidates.length ? importCandidates.map((candidate, index) => `<label class="import-host-row"><input type="checkbox" data-import-index="${index}" checked /><span class="import-host-copy"><strong>${escapeHtml(candidate.alias)}</strong><span>${escapeHtml(candidate.username || '未配置用户')}@${escapeHtml(candidate.hostname)}:${candidate.port}${candidate.proxy_jump ? ` · ProxyJump ${escapeHtml(candidate.proxy_jump)}` : ''}</span>${candidate.warning ? `<small>${escapeHtml(candidate.warning)}</small>` : ''}</span></label>`).join('') : '<p class="field-help">没有找到可导入的具体 Host，或配置解析失败。</p>';
+  $('import-host-list').innerHTML = importCandidates.length ? importCandidates.map((candidate, index) => `<div class="import-host-row"><label class="import-host-select"><input type="checkbox" data-import-index="${index}" ${candidate.importable ? 'checked' : 'disabled'} /><span class="import-host-copy"><strong>${escapeHtml(candidate.alias)}${candidate.existing ? ' · 已存在' : ''}</strong><span>${escapeHtml(candidate.username || '未配置用户')}@${escapeHtml(candidate.hostname || '无法解析')}:${candidate.port}${candidate.proxy_jump ? ` · ProxyJump ${escapeHtml(candidate.proxy_jump)}` : ''}</span>${candidate.warning ? `<small>${escapeHtml(candidate.warning)}</small>` : ''}</span></label><div class="import-host-options"><select class="import-kind"><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select><input class="import-proxy-host" value="127.0.0.1" aria-label="代理地址" /><input class="import-proxy-port" type="number" min="1" max="65535" value="7890" aria-label="代理端口" /><input class="import-remote-port" type="number" min="1" max="65535" value="${18080 + index}" aria-label="远程端口" /><label class="import-overwrite-label" ${candidate.existing ? '' : 'hidden'}><input class="import-overwrite" type="checkbox" /> 更新已有</label></div></div>`).join('') : '<p class="field-help">没有找到可导入的具体 Host，或配置解析失败。</p>';
   updateImportCount();
 }
 function renderDetectedProxies() {
@@ -27,6 +32,7 @@ function renderDetectedProxies() {
 }
 function selectImportProxy(item, button) {
   $('import-proxy-kind').value = item.proxy.kind; $('import-proxy-host').value = item.proxy.host; $('import-proxy-port').value = item.proxy.port;
+  document.querySelectorAll('.import-host-row').forEach(row => { row.querySelector('.import-kind').value = item.proxy.kind; row.querySelector('.import-proxy-host').value = item.proxy.host; row.querySelector('.import-proxy-port').value = item.proxy.port; });
   document.querySelectorAll('.proxy-choice').forEach(choice => choice.classList.remove('active')); button?.classList.add('active');
 }
 async function openImport() {
@@ -124,7 +130,6 @@ function updateActions({host, status, error}) {
   $('stop').disabled = !running && !reconnecting;
   $('apply-shell').disabled = formDirty || !running || applied;
   $('remove-shell').disabled = !applied;
-  $('delete').disabled = applied;
   $('generate-docker').disabled = formDirty;
   $('shell-status').textContent = reconnecting ? '隧道重连中…' : (applied ? (running ? 'Shell 已配置' : 'Shell 已配置 · 隧道已停止，可重新开启或移除配置') : 'Shell 未配置');
   $('shell-status').title = error || '';
@@ -158,9 +163,9 @@ function render() {
     $('hosts').appendChild(card);
   }
 }
-function openHost(item, tab) {
+async function openHost(item, tab) {
   if (selectedId === item.host.id) setTab(tab);
-  else if (canSwitch()) edit(item, tab);
+  else if (await canSwitch()) edit(item, tab);
 }
 async function quickAction(item, action) {
   const id = item.host.id;
@@ -172,7 +177,7 @@ async function quickAction(item, action) {
     if (action === 'proxy') { openHost(item, 'operations'); return; }
     if (action === 'shell') {
       if (item.host.applied_changes.length) {
-        if (!confirm('移除该主机的 Shell 代理配置并按安全策略恢复？')) return;
+        if (!await confirmAction(`移除「${item.host.name}」的 Shell 代理？`, '将按安全策略恢复远程 Shell 配置。', '移除并恢复')) return;
         await invoke('remove_shell', { id });
       } else {
         await invoke('apply_shell', { id });
@@ -192,7 +197,18 @@ async function refresh() {
   } catch (error) { message(String(error), true); }
 }
 function formHost() { return { id: value('id'), name: value('name'), host: value('host'), port: Number(value('port')), username: value('username'), identity_file: value('identity-file') || null, ssh_config: value('ssh-config') || null, proxy_jump: value('proxy-jump') || null, docker_registry_mirrors: $('docker-mirrors').value.split('\n').map(item => item.trim()).filter(Boolean), remote_port: Number(value('remote-port')), auto_reconnect: $('auto-reconnect').checked, applied_changes: [], proxy_tests: proxyTestRows(), local_proxy: { kind: value('proxy-kind'), host: value('proxy-host'), port: Number(value('proxy-port')) } }; }
-function canSwitch() { return !formDirty || confirm('放弃未保存的主机修改？'); }
+function confirmAction(title, detail, action) {
+  const dialog = $('confirm-dialog');
+  $('confirm-title').textContent = title;
+  $('confirm-detail').textContent = detail;
+  $('confirm-action').textContent = action;
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'accept'), { once: true });
+  });
+}
+function canSwitch() { return !formDirty || confirmAction('放弃未保存的修改？', '切换后，当前主机的修改将丢失。', '放弃修改'); }
 $('host-form').addEventListener('input', () => {
   formDirty = true;
   $('docker-config').value = $('docker-daemon-config').value = '';
@@ -222,10 +238,16 @@ $('host-form').onsubmit = async (event) => {
     message('主机已保存');
   } catch (error) { message(String(error), true); }
 };
-$('new-host').onclick = $('top-new').onclick = $('welcome-add').onclick = () => { if (canSwitch()) emptyForm(); };
-$('import-hosts').onclick = () => { if (canSwitch()) openImport(); };
+$('new-host').onclick = $('top-new').onclick = $('welcome-add').onclick = async () => { if (await canSwitch()) emptyForm(); };
+$('import-hosts').onclick = async () => { if (await canSwitch()) openImport(); };
 $('close-import').onclick = $('cancel-import').onclick = closeImport;
 $('import-modal').onclick = (event) => { if (event.target === $('import-modal')) closeImport(); };
+$('choose-import').onclick = async () => {
+  try {
+    const path = await invoke('choose_ssh_config');
+    $('import-path').value = path; showImportError('');
+  } catch (error) { showImportError(String(error)); }
+};
 $('scan-import').onclick = async () => {
   showImportError(''); $('scan-import').disabled = true;
   try {
@@ -235,20 +257,22 @@ $('scan-import').onclick = async () => {
   $('scan-import').disabled = false;
 };
 $('import-host-list').onchange = updateImportCount;
+$('import-host-list').oninput = (event) => { if (event.target.matches('.import-proxy-host, .import-proxy-port, .import-remote-port, .import-kind')) updateImportCount(); };
 $('detected-proxies').onclick = (event) => { const button = event.target.closest('[data-proxy-index]'); if (button) selectImportProxy(detectedProxies[Number(button.dataset.proxyIndex)], button); };
 $('confirm-import').onclick = async () => {
   const selected = [...document.querySelectorAll('#import-host-list input:checked')].map(input => importCandidates[Number(input.dataset.importIndex)]);
   try {
-    const result = await invoke('import_ssh_hosts', { hosts: selected, proxy: importProxy(), remotePortStart: Number($('import-remote-port').value) });
+    const items = [...document.querySelectorAll('#import-host-list input[data-import-index]:checked')].map(input => importItem(Number(input.dataset.importIndex)));
+    const result = await invoke('import_ssh_hosts', { items });
     closeImport(); await refresh(); message(`已导入 ${result.imported} 台主机，跳过 ${result.skipped} 台`);
   } catch (error) { showImportError(String(error)); }
 };
-$('home-button').onclick = () => { if (canSwitch()) setTab('overview'); };
+$('home-button').onclick = async () => { if (await canSwitch()) setTab('overview'); };
 tabs.forEach(tab => {
-  tab.onclick = () => {
+  tab.onclick = async () => {
     const name = tab.dataset.tab;
     if (name === activeTab) return;
-    if (!canSwitch()) return;
+    if (!await canSwitch()) return;
     if (!selectedId) emptyForm(name);
     else setTab(name);
   };
@@ -261,7 +285,11 @@ $('close-message').onclick = () => { clearTimeout(messageTimer); $('message').hi
 $('refresh').onclick = refresh;
 $('delete').onclick = async () => {
   const id = selectedId;
-  if (!id || !confirm('删除主机并停止其隧道？')) return;
+  const host = hosts.find(item => item.host.id === id)?.host;
+  if (!host) return message('请先选择主机', true);
+  if (host.applied_changes.length) return message('请先在「操作」页点击 Shell 环境下的「移除并恢复」，再删除主机。', true);
+  if (!await confirmAction(`删除主机「${host.name}」？`, '将停止该主机的隧道并从 ProxyGo 移除记录。本机 SSH Config 文件会保留。', '确认删除')) return;
+  $('delete').disabled = true;
   try {
     await invoke('delete_host', { id });
     if (selectedId === id) {
@@ -274,6 +302,7 @@ $('delete').onclick = async () => {
     await refresh();
     message('主机已删除');
   } catch (error) { message(String(error), true); }
+  finally { $('delete').disabled = false; }
 };
 $('test-ssh').onclick = async () => { if (!selectedId) return message('请先保存并选择主机', true); try { message(await invoke('test_ssh', { id: selectedId })); } catch (error) { message(String(error), true); } };
 $('test-proxy').onclick = async () => { const item = hosts.find(entry => entry.host.id === selectedId); const test = item?.host.proxy_tests?.[0]; if (!test) return message('没有配置代理测试目标', true); await runProxyTest(test); };

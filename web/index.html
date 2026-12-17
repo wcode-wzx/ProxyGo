@@ -39,7 +39,7 @@
           <div id="welcome" class="welcome-card"><div class="welcome-copy"><div class="eyebrow">LOCAL PROXY · REMOTE ACCESS</div><h1>把本地代理，<br /><em>安全带到服务器。</em></h1><p>通过 SSH 反向隧道，让没有代理的远程服务器使用你本机的网络出口。</p><button id="welcome-add" class="primary-button">开始添加主机 <span>→</span></button></div><div class="welcome-visual"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="visual-node local"><span class="node-icon">⌂</span><b>本地</b><small>代理出口</small></div><div class="visual-line"><i></i><i></i><i></i></div><div class="visual-node remote"><span class="node-icon">▣</span><b>远程</b><small>SSH 主机</small></div></div></div>
 
           <section id="editor" class="editor-shell" hidden>
-            <div class="editor-heading"><div><div class="eyebrow">CONNECTION PROFILE</div><h1 id="editor-title">新增主机</h1><p id="editor-subtitle">配置 SSH 连接和本地代理来源</p></div><div class="heading-actions"><button id="delete" class="delete-button" hidden>删除主机</button><div id="connection-badge" class="status-badge stopped"><span class="status-dot"></span><span id="connection-status">未连接</span></div></div></div>
+            <div class="editor-heading"><div><div class="eyebrow">CONNECTION PROFILE</div><h1 id="editor-title">新增主机</h1><p id="editor-subtitle">配置 SSH 连接和本地代理来源</p></div><div class="heading-actions"><button id="delete" type="button" class="delete-button" hidden>删除主机</button><div id="connection-badge" class="status-badge stopped"><span class="status-dot"></span><span id="connection-status">未连接</span></div></div></div>
 
             <form id="host-form" class="profile-form">
               <input id="id" type="hidden" />
@@ -69,10 +69,20 @@
         </div>
       </main>
     </div>
+    <dialog id="confirm-dialog" class="modal-card" aria-labelledby="confirm-title" aria-describedby="confirm-detail">
+      <form method="dialog">
+        <h2 id="confirm-title"></h2>
+        <p id="confirm-detail"></p>
+        <div class="button-row">
+          <button class="secondary-button small" value="cancel" autofocus>取消</button>
+          <button id="confirm-action" class="delete-button" value="accept"></button>
+        </div>
+      </form>
+    </dialog>
     <section id="import-modal" class="modal" hidden>
       <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="import-title">
         <div class="modal-heading"><div><div class="eyebrow">IMPORT WORKFLOW</div><h2 id="import-title">从 SSH Config 导入</h2><p>读取本机 SSH 配置和代理设置，不会复制私钥内容。</p></div><button id="close-import" class="toast-close" type="button" aria-label="关闭导入窗口">×</button></div>
-        <div class="import-step"><label>SSH Config 路径<input id="import-path" placeholder="~/.ssh/config" /></label><button id="scan-import" type="button" class="secondary-button small">扫描主机</button></div>
+        <div class="import-step"><label>SSH Config 路径<input id="import-path" placeholder="~/.ssh/config" /></label><button id="choose-import" type="button" class="secondary-button small">选择文件</button><button id="scan-import" type="button" class="secondary-button small">扫描主机</button></div>
         <div id="import-error" class="import-error" hidden></div>
         <div id="import-host-list" class="import-host-list"><p class="field-help">填写路径后点击“扫描主机”。</p></div>
         <div class="import-proxy"><div class="card-heading"><div class="card-icon purple">◈</div><div><h3>本机代理</h3><p>可使用检测到的代理，或手动填写</p></div></div><div id="detected-proxies" class="detected-proxies"></div><div class="form-grid import-proxy-grid"><label>协议类型<select id="import-proxy-kind"><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select></label><label>代理地址<input id="import-proxy-host" value="127.0.0.1" /></label><label>代理端口<input id="import-proxy-port" type="number" min="1" max="65535" value="7890" /></label><label>远程起始端口<input id="import-remote-port" type="number" min="1" max="65535" value="18080" /></label></div></div>

@@ -38,6 +38,11 @@
 .import-host:hover { color: white; border-color: #5b91e6; background: #172f52; }
 .modal { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; padding: 30px; background: #050a14b8; backdrop-filter: blur(5px); }
 .modal-card { width: min(780px, 100%); max-height: calc(100vh - 60px); overflow: auto; padding: 25px; border: 1px solid #31527d; border-radius: 15px; background: #111d31; box-shadow: 0 25px 80px #020711dd; }
+#confirm-dialog { width: min(420px, 90vw); color: var(--text); overflow-wrap: anywhere; }
+#confirm-dialog::backdrop { background: #050a14b8; backdrop-filter: blur(5px); }
+#confirm-title { margin: 0; font-size: 18px; }
+#confirm-detail { margin: 10px 0 22px; color: #adbad0; font-size: 13px; }
+#confirm-dialog .button-row { justify-content: flex-end; }
 .modal-heading, .modal-footer, .import-step { display: flex; align-items: flex-end; justify-content: space-between; gap: 15px; }
 .modal-heading { align-items: flex-start; margin-bottom: 20px; }
 .modal-heading h2 { margin: 6px 0 4px; font-size: 20px; }
@@ -45,14 +50,19 @@
 .import-step { align-items: flex-end; }
 .import-step label { flex: 1; }
 .import-host-list { display: grid; gap: 7px; max-height: 220px; overflow: auto; margin-top: 16px; padding: 8px; border: 1px solid #263b5a; border-radius: 9px; background: #0c1728; }
-.import-host-row { display: flex; align-items: flex-start; gap: 9px; padding: 9px; border: 1px solid transparent; border-radius: 7px; background: #13223a; }
-.import-host-row:has(input:checked) { border-color: #3c70b8; background: #172d4d; }
+.import-host-row { padding: 9px; border: 1px solid transparent; border-radius: 7px; background: #13223a; }
+.import-host-row:has(input[data-import-index]:checked) { border-color: #3c70b8; background: #172d4d; }
+.import-host-select { display: flex; align-items: flex-start; gap: 9px; }
 .import-host-row input { width: auto; margin: 3px 0 0; }
 .import-host-copy { min-width: 0; flex: 1; }
 .import-host-copy strong, .import-host-copy span, .import-host-copy small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .import-host-copy strong { color: #dbe7f8; font-size: 12px; }
 .import-host-copy span { margin-top: 3px; color: #9ab0ce; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .import-host-copy small { margin-top: 3px; color: #d1a875; font-size: 10px; }
+.import-host-options { display: grid; grid-template-columns: 90px 1fr 90px 95px auto; gap: 6px; margin: 9px 0 0 25px; }
+.import-host-options input, .import-host-options select { margin-top: 0; padding: 6px 7px; font-size: 10px; }
+.import-overwrite-label { display: flex; align-items: center; gap: 4px; white-space: nowrap; font-size: 10px; }
+.import-overwrite-label input { margin: 0; }
 .import-error { margin-top: 12px; padding: 9px 11px; color: #ffd0d0; border: 1px solid #814444; border-radius: 7px; background: #3c2028; font-size: 11px; }
 .import-proxy { margin-top: 15px; padding: 16px; border: 1px solid #263b5a; border-radius: 10px; background: #0e192b; }
 .import-proxy .card-heading { margin-bottom: 12px; }

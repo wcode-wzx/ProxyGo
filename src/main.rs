@@ -60,6 +60,8 @@ struct SshHostCandidate {
     proxy_jump: Option<String>,
     ssh_config: String,
     warning: Option<String>,
+    existing: bool,
+    importable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +80,14 @@ struct DetectedProxy {
 struct ImportResult {
     imported: usize,
     skipped: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SshImportItem {
+    candidate: SshHostCandidate,
+    proxy: LocalProxy,
+    remote_port: u16,
+    overwrite: bool,
 }
 
 fn default_proxy_tests() -> Vec<ProxyTestTarget> {
@@ -318,6 +328,8 @@ fn ssh_config_values(path: &PathBuf, alias: &str) -> Result<SshHostCandidate, St
         proxy_jump,
         ssh_config: path.to_string_lossy().into_owned(),
         warning,
+        existing: false,
+        importable: true,
     })
 }
 
@@ -785,15 +797,43 @@ fn list_hosts(state: State<'_, AppState>) -> Result<Vec<HostSummary>, String> {
 }
 
 #[tauri::command]
-fn scan_ssh_config(path: Option<String>) -> Result<SshImportPreview, String> {
+fn scan_ssh_config(
+    path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<SshImportPreview, String> {
     let path = path
         .filter(|value| !value.trim().is_empty())
         .map(|value| expand_home(&value))
         .unwrap_or_else(default_ssh_config_path);
-    let hosts = ssh_config_aliases(&path)?
-        .into_iter()
-        .filter_map(|alias| ssh_config_values(&path, &alias).ok())
-        .collect();
+    let mut hosts = Vec::new();
+    for alias in ssh_config_aliases(&path)? {
+        match ssh_config_values(&path, &alias) {
+            Ok(candidate) => hosts.push(candidate),
+            Err(error) => hosts.push(SshHostCandidate {
+                alias,
+                hostname: String::new(),
+                username: String::new(),
+                port: 22,
+                identity_file: None,
+                proxy_jump: None,
+                ssh_config: path.to_string_lossy().into_owned(),
+                warning: Some(error),
+                existing: false,
+                importable: false,
+            }),
+        }
+    }
+    let config = state
+        .config
+        .lock()
+        .map_err(|_| "配置锁已损坏".to_string())?;
+    for candidate in &mut hosts {
+        let id = imported_host_id(&candidate.alias);
+        candidate.existing = config
+            .hosts
+            .iter()
+            .any(|host| host.name == candidate.alias || host.id == id);
+    }
     Ok(SshImportPreview {
         path: path.to_string_lossy().into_owned(),
         hosts,
@@ -806,17 +846,23 @@ fn detect_proxies() -> Vec<DetectedProxy> {
 }
 
 #[tauri::command]
+fn choose_ssh_config() -> Result<String, String> {
+    if !cfg!(target_os = "macos") {
+        return Err("当前平台暂不支持原生文件选择，请手动填写 SSH config 路径".into());
+    }
+    let script = r#"POSIX path of (choose file with prompt "选择 SSH config" default location (path to home folder))"#;
+    let mut command = Command::new("osascript");
+    command.args(["-e", script]);
+    run_command(&mut command, "选择 SSH config").map(|path| path.trim().into())
+}
+
+#[tauri::command]
 fn import_ssh_hosts(
-    hosts: Vec<SshHostCandidate>,
-    proxy: LocalProxy,
-    remote_port_start: u16,
+    items: Vec<SshImportItem>,
     state: State<'_, AppState>,
 ) -> Result<ImportResult, String> {
-    if hosts.is_empty() {
+    if items.is_empty() {
         return Err("请至少选择一台 SSH 主机".into());
-    }
-    if proxy.host.is_empty() || proxy.port == 0 || remote_port_start == 0 {
-        return Err("代理地址、代理端口和远程监听端口不能为空".into());
     }
     let mut config = state
         .config
@@ -829,21 +875,21 @@ fn import_ssh_hosts(
         .collect::<HashSet<_>>();
     let mut imported = 0;
     let mut skipped = 0;
-    for candidate in hosts {
-        let id = imported_host_id(&candidate.alias);
-        if config
-            .hosts
-            .iter()
-            .any(|host| host.name == candidate.alias || host.id == id)
-        {
+    for item in items {
+        let candidate = item.candidate;
+        if !candidate.importable {
             skipped += 1;
             continue;
         }
-        let Some(remote_port) =
-            (remote_port_start..=u16::MAX).find(|port| used_ports.insert(*port))
-        else {
-            return Err("没有可用的远程监听端口".into());
-        };
+        let id = imported_host_id(&candidate.alias);
+        let existing_index = config
+            .hosts
+            .iter()
+            .position(|host| host.name == candidate.alias || host.id == id);
+        if existing_index.is_some() && !item.overwrite {
+            skipped += 1;
+            continue;
+        }
         let host = HostConfig {
             id,
             name: candidate.alias,
@@ -854,14 +900,50 @@ fn import_ssh_hosts(
             ssh_config: Some(candidate.ssh_config),
             proxy_jump: candidate.proxy_jump,
             docker_registry_mirrors: Vec::new(),
-            local_proxy: proxy.clone(),
-            remote_port,
+            local_proxy: item.proxy,
+            remote_port: item.remote_port,
             auto_reconnect: true,
             applied_changes: Vec::new(),
             proxy_tests: default_proxy_tests(),
         };
         validate_host(&host)?;
-        config.hosts.push(host);
+        if let Some(index) = existing_index {
+            let old = config.hosts[index].clone();
+            let mut updated = host;
+            updated.id = old.id.clone();
+            updated.applied_changes = old.applied_changes.clone();
+            updated.proxy_tests = old.proxy_tests.clone();
+            updated.docker_registry_mirrors = old.docker_registry_mirrors.clone();
+            if config.hosts.iter().enumerate().any(|(other_index, other)| {
+                other_index != index && other.remote_port == updated.remote_port
+            }) {
+                return Err(format!(
+                    "远程监听端口 {} 已被其他主机占用",
+                    updated.remote_port
+                ));
+            }
+            let mut tunnels = state
+                .tunnels
+                .lock()
+                .map_err(|_| "隧道锁已损坏".to_string())?;
+            if tunnels.get(&old.id).is_some_and(|tunnel| {
+                tunnel.status != Status::Stopped && tunnel_config_changed(&old, &updated)
+            }) {
+                return Err(format!(
+                    "主机 {} 的隧道正在运行，请先停止后再更新",
+                    updated.name
+                ));
+            }
+            if let Some(tunnel) = tunnels.get_mut(&old.id) {
+                tunnel.host = updated.clone();
+            }
+            config.hosts[index] = updated;
+        } else {
+            if !used_ports.insert(host.remote_port) {
+                return Err(format!("远程监听端口 {} 已被占用", host.remote_port));
+            }
+            config.hosts.push(host);
+        }
         imported += 1;
     }
     state.save_config(&config)?;
@@ -1132,6 +1214,7 @@ fn main() {
             list_hosts,
             scan_ssh_config,
             detect_proxies,
+            choose_ssh_config,
             import_ssh_hosts,
             save_host,
             delete_host,
