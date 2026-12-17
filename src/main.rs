@@ -652,11 +652,11 @@ fn test_proxy_target(
     })?;
     let url = proxy_url(&host);
     let command = format!(
-        "HTTP_PROXY={proxy} HTTPS_PROXY={proxy} ALL_PROXY={proxy} curl -fsS -o /dev/null -w '%{{time_total}}' --connect-timeout 5 --max-time 10 {target}",
+        "curl -q -gfsS --proxy {proxy} --noproxy '' -o /dev/null -w '%{{time_total}}\\n' --connect-timeout 15 --max-time 20 -- {target}",
         proxy = shell_quote(&url),
         target = shell_quote(&target.url)
     );
-    let output = run_ssh(&host, &["sh", "-lc", &command], None)?;
+    let output = run_ssh(&host, &["sh", "-s"], Some(&command))?;
     let seconds = output
         .trim()
         .parse::<f64>()
