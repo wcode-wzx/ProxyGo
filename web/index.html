@@ -24,11 +24,12 @@
       <main class="main-content">
         <header class="topbar">
           <div class="breadcrumbs"><span>主机管理</span><span class="slash">/</span><strong id="breadcrumb">工作台</strong></div>
-          <nav id="dashboard" class="dashboard-tabs" aria-label="主机导航">
-            <button class="dashboard-tab" data-tab="overview" aria-controls="welcome" aria-current="page">概览</button>
-            <button class="dashboard-tab" data-tab="operations" aria-controls="selected-actions" disabled>操作</button>
-            <button class="dashboard-tab" data-tab="basic" aria-controls="tab-basic">配置</button>
-            <button class="dashboard-tab" data-tab="docker" aria-controls="tab-docker">Docker</button>
+            <nav id="dashboard" class="dashboard-tabs" aria-label="主机导航">
+              <button class="dashboard-tab" data-tab="overview" aria-controls="welcome" aria-current="page">概览</button>
+              <button class="dashboard-tab" data-tab="connections" aria-controls="connections-panel">连接</button>
+              <button class="dashboard-tab" data-tab="operations" aria-controls="selected-actions" disabled>操作</button>
+              <button class="dashboard-tab" data-tab="basic" aria-controls="tab-basic">配置</button>
+              <button class="dashboard-tab" data-tab="docker" aria-controls="tab-docker">Docker</button>
           </nav>
           <div class="topbar-actions"><span id="last-refresh" class="last-refresh">状态同步中</span><button id="home-button" class="ghost-button">工作台</button><button id="top-new" class="ghost-button">＋ 新主机</button></div>
         </header>
@@ -38,7 +39,7 @@
         <section class="content-wrap">
           <div id="welcome" class="welcome-card"><div class="welcome-copy"><div class="eyebrow">LOCAL PROXY · REMOTE ACCESS</div><h1>把本地代理，<br /><em>安全带到服务器。</em></h1><p>通过 SSH 反向隧道，让没有代理的远程服务器使用你本机的网络出口。</p><button id="welcome-add" class="primary-button">开始添加主机 <span>→</span></button></div><div class="welcome-visual"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="visual-node local"><span class="node-icon">⌂</span><b>本地</b><small>代理出口</small></div><div class="visual-line"><i></i><i></i><i></i></div><div class="visual-node remote"><span class="node-icon">▣</span><b>远程</b><small>SSH 主机</small></div></div></div>
 
-          <section id="editor" class="editor-shell" hidden>
+           <section id="editor" class="editor-shell" hidden>
             <div class="editor-heading"><div><div class="eyebrow">CONNECTION PROFILE</div><h1 id="editor-title">新增主机</h1><p id="editor-subtitle">配置 SSH 连接和本地代理来源</p></div><div class="heading-actions"><button id="delete" type="button" class="delete-button" hidden>删除主机</button><div id="connection-badge" class="status-badge stopped"><span class="status-dot"></span><span id="connection-status">未连接</span></div></div></div>
 
             <form id="host-form" class="profile-form">
@@ -64,8 +65,15 @@
             </form>
 
             <section id="selected-actions" class="operations tab-panel" data-panel="operations" hidden><div class="operations-heading"><div><div class="eyebrow">OPERATIONS</div><h2>隧道与 Shell</h2></div><span id="shell-status" class="operation-state"></span></div><p id="dirty" class="dirty-notice" hidden>当前表单有未保存修改。请保存后再执行操作。</p><div class="operation-grid"><div class="operation-card tunnel-card"><div class="operation-card-top"><div class="operation-symbol blue-bg">⇄</div><div><h3>SSH 反向隧道</h3><p>把远程端口连接到本地代理</p></div></div><div class="operation-buttons"><button id="start" class="primary-button small">开启隧道</button><button id="stop" class="secondary-button small">停止</button></div><div class="operation-note">隧道仅绑定远程 <code>127.0.0.1</code>，不会暴露到公网</div></div><div class="operation-card shell-card"><div class="operation-card-top"><div class="operation-symbol green-bg">$</div><div><h3>Shell 环境</h3><p>为新 Bash 会话设置代理变量</p></div></div><div class="operation-buttons"><button id="apply-shell" class="secondary-button small">应用到 Shell</button><button id="remove-shell" class="text-button small">移除并恢复</button></div><div class="operation-note">移除时自动检查外部修改，保留用户内容</div></div></div><div class="proxy-results-card"><div class="operations-heading"><div><div class="eyebrow">PROXY CHECK</div><h2>代理延迟测试</h2></div><button id="test-all-proxy" type="button" class="secondary-button small">测试全部</button></div><div id="proxy-test-results" class="proxy-test-results"></div></div></section>
-          </section>
-        </section>
+           </section>
+           <section id="connections-panel" class="connections-panel" data-panel="connections" hidden>
+             <div class="connections-heading"><div><div class="eyebrow">SSH TUNNELS</div><h1>连接</h1><p>查看 SSH 隧道和远程代理监听状态</p></div><button id="stop-all-connections" type="button" class="secondary-button small">停止全部</button></div>
+             <div class="connection-toolbar"><div class="connection-segment" role="tablist" aria-label="连接状态"><button type="button" class="connection-filter-tab active" data-connection-state="active">活跃 <b id="active-connection-count">0</b></button><button type="button" class="connection-filter-tab" data-connection-state="closed">已关闭 <b id="closed-connection-count">0</b></button></div><select id="connection-kind-filter" aria-label="连接类型"><option value="all">All</option><option value="connected">隧道运行中</option><option value="reconnecting">重连中</option><option value="stopped">已停止</option></select><label class="connection-search"><span>⌕</span><input id="connection-search" type="search" placeholder="过滤主机、地址或代理" /></label><button id="refresh-connections" type="button" class="icon-button" title="刷新连接">↻</button></div>
+             <div class="connection-table"><div class="connection-table-head"><span>主机</span><span>SSH 地址</span><span>远程监听</span><span>本地代理</span><span>状态</span><span></span></div><div id="connection-list"></div></div>
+             <p id="connection-empty" class="connection-empty" hidden>没有符合筛选条件的连接。</p>
+             <p class="connection-note">连接页展示 ProxyGo 管理的 SSH 隧道状态。域名、上下行流量和链路规则需要代理内核提供额外的连接统计接口。</p>
+           </section>
+         </section>
         </div>
       </main>
     </div>

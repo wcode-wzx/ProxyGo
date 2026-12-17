@@ -6,6 +6,7 @@ let proxyResults = {};
 const proxyInFlight = new Set();
 let importCandidates = [];
 let detectedProxies = [];
+let connectionState = 'active';
 const $ = (id) => document.getElementById(id);
 const value = (id) => $(id).value.trim();
 let messageTimer;
@@ -85,7 +86,7 @@ function setTab(name) {
     document.querySelectorAll('.host-item').forEach((item) => item.classList.remove('selected'));
   }
   $('welcome').hidden = !overview;
-  $('editor').hidden = overview;
+  $('editor').hidden = overview || name === 'connections';
   tabs.forEach(tab => {
     if (tab.dataset.tab === name) tab.setAttribute('aria-current', 'page');
     else tab.removeAttribute('aria-current');
@@ -143,6 +144,29 @@ function updateActions({host, status, error}) {
   updateRoutePreview();
 }
 function updateRoutePreview() { const proxyHost = value('proxy-host') || '127.0.0.1'; const proxyPort = value('proxy-port') || '7890'; const remotePort = value('remote-port') || '18080'; $('route-preview').innerHTML = `${escapeHtml(proxyHost)}:${escapeHtml(proxyPort)} <b>→ SSH →</b> 127.0.0.1:${escapeHtml(remotePort)}`; }
+function proxyEndpoint(host) { const scheme = host.local_proxy.kind === 'socks5' ? 'socks5' : host.local_proxy.kind; return `${scheme}://${host.local_proxy.host}:${host.local_proxy.port}`; }
+function renderConnections() {
+  const active = hosts.filter(item => item.status === 'connected' || item.status === 'reconnecting');
+  const closed = hosts.filter(item => item.status === 'stopped');
+  $('active-connection-count').textContent = active.length;
+  $('closed-connection-count').textContent = closed.length;
+  const stateHosts = connectionState === 'active' ? active : closed;
+  const kind = $('connection-kind-filter').value;
+  const query = $('connection-search').value.trim().toLowerCase();
+  const filtered = stateHosts.filter(item => {
+    const host = item.host;
+    const matchesKind = kind === 'all' || item.status === kind;
+    const haystack = `${host.name} ${host.host} ${host.username} ${host.remote_port} ${host.local_proxy.host} ${host.local_proxy.port}`.toLowerCase();
+    return matchesKind && (!query || haystack.includes(query));
+  });
+  $('connection-list').innerHTML = filtered.map(item => {
+    const host = item.host;
+    const status = item.status === 'connected' ? '活跃' : item.status === 'reconnecting' ? `重连中${item.retry_in ? ` · ${item.retry_in}s` : ''}` : '已关闭';
+    const statusClass = item.status === 'connected' ? 'online' : item.status === 'reconnecting' ? 'reconnecting' : 'closed';
+    return `<button type="button" class="connection-row" data-connection-id="${escapeHtml(host.id)}"><span class="connection-host"><strong>${escapeHtml(host.name)}</strong><small>${escapeHtml(host.username)}@${escapeHtml(host.host)}:${host.port}</small></span><span class="connection-address">${escapeHtml(host.host)}:${host.port}</span><span class="connection-port">127.0.0.1:${host.remote_port}</span><span class="connection-proxy">${escapeHtml(proxyEndpoint(host))}</span><span class="connection-status ${statusClass}"><i></i>${status}</span><span class="connection-arrow">›</span></button>`;
+  }).join('');
+  $('connection-empty').hidden = filtered.length !== 0;
+}
 function render() {
   $('hosts').innerHTML = ''; $('empty').hidden = hosts.length !== 0; $('host-count').textContent = hosts.length;
   for (const item of hosts) {
@@ -162,6 +186,7 @@ function render() {
     };
     $('hosts').appendChild(card);
   }
+  renderConnections();
 }
 async function openHost(item, tab) {
   if (selectedId === item.host.id) setTab(tab);
@@ -191,6 +216,7 @@ async function refresh() {
   try {
     const next = await invoke('list_hosts');
     if (JSON.stringify(next) !== JSON.stringify(hosts)) { hosts = next; render(); }
+    else if (activeTab === 'connections') renderConnections();
     $('last-refresh').textContent = `刚刚同步 · ${new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}`;
     const current = hosts.find(item => item.host.id === selectedId);
     if (current) updateActions(current);
@@ -277,6 +303,29 @@ tabs.forEach(tab => {
     else setTab(name);
   };
 });
+document.querySelector('[data-tab="connections"]').onclick = async () => {
+  if (activeTab === 'connections') return;
+  if (!await canSwitch()) return;
+  setTab('connections'); renderConnections();
+};
+document.querySelectorAll('[data-connection-state]').forEach(button => {
+  button.onclick = () => { connectionState = button.dataset.connectionState; document.querySelectorAll('[data-connection-state]').forEach(item => item.classList.toggle('active', item === button)); renderConnections(); };
+});
+$('connection-kind-filter').onchange = $('connection-search').oninput = renderConnections;
+$('refresh-connections').onclick = refresh;
+$('connection-list').onclick = (event) => {
+  const row = event.target.closest('[data-connection-id]');
+  const item = hosts.find(entry => entry.host.id === row?.dataset.connectionId);
+  if (item) openHost(item, 'operations');
+};
+$('stop-all-connections').onclick = async () => {
+  const running = hosts.filter(item => item.status === 'connected' || item.status === 'reconnecting');
+  if (!running.length) return message('没有运行中的 SSH 隧道');
+  for (const item of running) {
+    try { await invoke('stop_tunnel', { id: item.host.id }); } catch (error) { message(String(error), true); return; }
+  }
+  await refresh(); message(`已停止 ${running.length} 条 SSH 隧道`);
+};
 $('host-form').addEventListener('invalid', event => {
   const panel = event.target.closest('[data-panel]');
   if (panel?.hidden) setTab(panel.dataset.panel);
