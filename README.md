@@ -8,33 +8,33 @@
 
 还在为手动配置远程服务器的 `.bashrc` 代理而烦恼吗？每换一台主机，就要重新填写代理地址、端口和环境变量；端口改了，又要登录服务器修改配置；不小心覆盖了原有 `.bashrc`，还可能影响其他用户或脚本。代理是否真的可用，也经常只能登录服务器后手动执行 `curl` 才知道。
 
-ProxyGo 是一个 Rust + Tauri 2 桌面工具，把本机的 HTTP、HTTPS 或 SOCKS5 代理通过 SSH 反向隧道带到远程服务器。你只需要在界面中管理主机和隧道，ProxyGo 会处理远程端口、Shell 环境变量、代理连通性测试和 Docker 配置。
+ProxyGo 是一个 Rust + Tauri 2 桌面工具，把本机的 HTTP、HTTPS 或 SOCKS5 代理通过 SSH 反向隧道带到远程服务器。你只需要在界面中管理主机和隧道，ProxyGo 会处理远程端口、Shell 环境变量、代理连通性测试、APT 和 pip 软件源，并生成 Docker 配置片段。
 
 ## 桌面安装包
 
 从 [GitHub Releases](https://github.com/wcode-wzx/ProxyGo/releases) 下载同一版本的安装包和 `SHA256SUMS.txt`，放在同一个文件夹里。只需下载自己平台的安装包。
 
-| 平台 | v0.1.0 安装包 |
+| 平台 | 安装包名称示例（源码版本 v0.2.1，已发布版本以 Releases 为准） |
 | --- | --- |
-| macOS 11 及以上（Apple Silicon 和 Intel） | `ProxyGo_0.1.0_universal.dmg` |
-| Windows x64 | `ProxyGo_0.1.0_x64-setup.exe` |
+| macOS 11 及以上（Apple Silicon 和 Intel） | `ProxyGo_0.2.1_universal.dmg` |
+| Windows x64 | `ProxyGo_0.2.1_x64-setup.exe` |
 
 如果版本尚未发布，可登录 GitHub，在 [GitHub Actions](https://github.com/wcode-wzx/ProxyGo/actions/workflows/desktop-build.yml) 中选择一次成功的构建，下载 `ProxyGo-macOS-universal` 或 `ProxyGo-Windows-x64` 并解压。每份构建产物保留 90 天，内含对应平台的安装包和校验文件。
 
 ### 安装前校验 SHA-256
 
-在安装包所在的文件夹打开终端，按平台运行下面的命令。示例使用 v0.1.0，其他版本请替换文件名。
+在安装包所在的文件夹打开终端，按平台运行下面的命令。示例使用 v0.2.1，其他版本请替换文件名。
 
 **macOS** 只校验 DMG。输出文件名和 `OK` 表示通过。
 
 ```bash
-grep -F '  ProxyGo_0.1.0_universal.dmg' SHA256SUMS.txt | shasum -a 256 -c -
+grep -F '  ProxyGo_0.2.1_universal.dmg' SHA256SUMS.txt | shasum -a 256 -c -
 ```
 
 **Windows PowerShell** 只校验 EXE。输出 `True` 且没有报错表示通过。
 
 ```powershell
-$file = 'ProxyGo_0.1.0_x64-setup.exe'
+$file = 'ProxyGo_0.2.1_x64-setup.exe'
 $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
 (Get-Content .\SHA256SUMS.txt) -contains "$hash  $file"
 ```
@@ -142,6 +142,28 @@ upg                # 关闭，也可以输入 unproxygo
 - 首次应用前先在本机保存待确认记录。如果 SSH 中断或应用结果未能写入本地，重新打开应用后仍可对原主机执行“移除并恢复”。待确认状态仅移除可识别的完整标记块。
 - 更换 SSH 目标、代理协议或远程监听端口前，请先恢复原主机的 Shell。修改名称和测试目标无需恢复。隧道停止后，也可单独修改本地代理地址和端口。
 
+### 镜像源与网络体检
+
+在已保存的主机上打开「镜像源」。远程 Linux 需要 Python 3.8 或更高版本。APT 支持能识别发行代号的 Debian 和 Ubuntu，pip 支持当前用户或指定虚拟环境。请选择可信的虚拟环境，扫描会调用其中的 Python。pip 写入后验证需要支持 `install --dry-run` 的版本。
+
+- 「源配置」中的「扫描配置」只读检查配置文件、环境变量、重复项和归属。诊断反映本次 SSH 会话，其他终端的临时设置可能不同。
+- 「网络体检」比较官方直连、已连接的 SSH 隧道和国内镜像。代理请求显式指定远端端口，无需加载 `.bashrc` 或执行 `pg`。直连优先使用 curl，缺少时使用 Python。代理测速必须有 curl，无法测试时会明确提示。
+- 直连的连接和总超时分别为 5 秒、12 秒，代理分别为 15 秒、20 秒。直连只测一次。代理遇到临时故障时，在本轮时间允许的情况下按原路径重试一次。证书或认证错误不会重试。切换主机、断开或重连后，旧数据会标为过期。单项复测仅刷新该行。
+- 「环境模板」支持对多台主机分别预检 APT 和 pip。预览后只执行勾选项。模板、收藏和自定义镜像库保存在本机。Docker 页面仅生成配置片段。
+
+### 一键恢复默认软件源
+
+选择主机，打开「镜像源 → 源配置 → 一键恢复默认」。先核对预览中的路径、保留项和跳过原因，再勾选需要处理的工具，点击「确认恢复默认」。操作只涉及当前主机的软件源，不会重装系统、卸载软件、修改 Shell 或清空环境变量。
+
+| 工具 | 会修改的内容 | 保留的内容 |
+| --- | --- | --- |
+| APT | 把可识别且匹配发行版的系统源切回官方地址，注释切换后完全重复的条目。影响全机，需要 root 或免交互 sudo | 安全更新、第三方仓库、禁用项、混合版本、组件和签名设置 |
+| pip | 移除当前用户新旧两处配置或选定虚拟环境中 `[global]`、`[install]` 下的 `index-url`、`extra-index-url`、`no-index`，回到 PyPI | 系统文件、其他环境、无关选项和注释。外部覆盖或无法安全解析时会跳过并提示 |
+
+两项分别直连预检、备份、写入并验证。APT 运行 `apt-get update` 并核对索引地址，不升级软件。pip 核对实际索引并模拟安装，不安装包。验证失败会尝试回滚该项，已成功的另一项保留。没有管理员权限时，可单独复制 APT 命令到远程终端审阅执行，完成后重新扫描。
+
+「恢复原配置」会还原 ProxyGo **首次修改前**的文件，可能包含原先的错误设置。「恢复官方源」仅给选中的工具切换地址。遇到其他设备归属、外部修改或未完成的操作时，先核对提示，ProxyGo 不会强制覆盖。
+
 ### Docker 配置
 
 ProxyGo 分别生成三类配置：
@@ -166,7 +188,7 @@ ProxyGo 不会直接修改远程 Docker 配置文件，也不会写死可能失�
 - 本地配置使用 JSON，不使用 SQLite。
 - 本地配置由 `dirs` 决定。macOS 通常使用 `~/Library/Application Support/proxygo/config.json`，Linux 通常使用 `~/.config/proxygo/config.json`。
 - 配置读取或解析失败时，应用会提示文件路径并停用写入。修复文件后重启即可。
-- 远程操作记录和备份位于 `~/.proxygo/operations/`、`~/.proxygo/backups/`。
+- Shell 操作记录和备份位于 `~/.proxygo/operations/`、`~/.proxygo/backups/`。APT 恢复记录位于 `/var/lib/proxygo/mirrors/apt`，pip 恢复记录位于用户主目录或虚拟环境的 `.proxygo/mirrors/pip`。
 - 私钥只保存路径，不保存私钥内容、密码或 token。
 - 远程配置修改会备份、记录操作 ID，并在移除时检查文件哈希。
 
@@ -189,7 +211,7 @@ cargo tauri dev
 
 ### 构建安装包
 
-推送主分支的应用代码或手动运行 `Desktop installers` 会触发双平台构建。macOS 会验证映像、签名和两种 CPU 架构，Windows 会执行静默安装并检查应用架构。也可以在对应系统上使用与 CI 一致的 Tauri CLI。
+拉取请求会运行 `Quality checks`。推送主分支的应用代码或手动运行 `Desktop installers` 后，Rust 检查、Linux 上的 Python 3.8、3.9、3.12 测试及 WebKit、Chromium 界面测试全部通过才会构建双平台安装包。macOS 会验证映像、签名和两种 CPU 架构，Windows 会执行静默安装并检查应用架构。也可以在对应系统上使用与 CI 一致的 Tauri CLI。
 
 ```bash
 # macOS，使用 rustup 管理的 Rust 工具链
@@ -206,18 +228,17 @@ npx --yes "@tauri-apps/cli@2.13.1" build --ci --target x86_64-pc-windows-msvc --
 
 ```bash
 cargo fmt --all -- --check
-cargo test
-cargo clippy --all-targets --all-features -- -D warnings
-node --check web/app.js
-cargo build --features custom-protocol
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+python3 -B -m unittest discover -s tests -v
+npm ci --ignore-scripts
+npx playwright install webkit chromium
+BROWSER=webkit npm run test:ui
+BROWSER=chromium npm run test:ui
+cargo build --locked --features custom-protocol
 ```
 
-端口检测的本地测试需要 Python 3。界面回归测试用模拟数据运行，不会连接服务器。安装 Node.js 的 `playwright` 包及对应的浏览器后，可执行以下命令。
-
-```bash
-node --test tests/dashboard.cjs
-BROWSER=chromium node --test tests/dashboard.cjs
-```
+上述命令使用 Bash 或 Zsh。Python 测试需要类 Unix 系统和带 pip 的 Python。界面测试使用模拟主机，不连接真实服务器。
 
 已使用 macOS 15.4 SDK 验证 Rust 工程的格式化和依赖检查。若系统默认 SDK 使用了更新但不兼容当前链接器的 `.tbd` 架构标记，可显式设置：
 

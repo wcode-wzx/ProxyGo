@@ -2,6 +2,7 @@
 const mirrors = (() => {
   const panel = document.getElementById('mirror-body');
   const scanButton = document.getElementById('mirror-scan');
+  const resetButton = document.getElementById('mirror-reset');
   const dialog = document.getElementById('mirror-dialog');
   const sessions = new Map();
   const labels = {apt: 'APT', pip: 'pip'};
@@ -11,6 +12,42 @@ const mirrors = (() => {
   const views = document.getElementById('mirror-views');
   const network = createNetworkViews({esc, request, task, render, modal, scan, labels, sessions,
     visible: s => s === current && activeTab === 'mirrors' && selectedId === s.id});
+
+  function sessionKey(host) {
+    return JSON.stringify([portKey(host), host.local_proxy, host.proxy_tests]);
+  }
+
+  function expire(s, reason) {
+    s.generation++;
+    s.expiredBecause = reason;
+    for (const row of s.report?.health?.rows || []) row.stale = true;
+    s.results = {};
+  }
+
+  function selectHost(id) {
+    if (current && current.id !== id) {
+      expire(current, '已切换主机');
+      current = null;
+    }
+  }
+
+  function updateTunnel(item) {
+    if (!current || item.host.id !== current.id) return;
+    if (current.key !== sessionKey(item.host)) {
+      expire(current, '主机配置已更改');
+      current = null;
+      if (activeTab === 'mirrors') open(item);
+      return;
+    }
+    const signature = JSON.stringify([item.status, item.connected_at, item.disconnected_at, item.reconnect_count]);
+    current.host = item.host;
+    if (current.tunnelState === signature) return;
+    if (current.tunnelState) {
+      expire(current, item.status === 'connected' ? '隧道已连接或重连' : '当前隧道已断开');
+    }
+    current.tunnelState = signature;
+    if (activeTab === 'mirrors' && !current.busy) render(current);
+  }
 
   function selectView(view) {
     if (!current || current.busy) return;
@@ -25,12 +62,12 @@ const mirrors = (() => {
 
   function open(item) {
     if (!item) return;
-    const key = JSON.stringify([portKey(item.host), item.host.local_proxy, item.host.proxy_tests]);
+    const key = sessionKey(item.host);
     if (!sessions.has(key)) {
-      sessions.set(key, {id: item.host.id, key, tool: 'apt', venv: '', choices: {}, results: {}, tunnel: false});
+      sessions.set(key, {generation: 0, id: item.host.id, key, tool: 'apt', venv: '', choices: {}, results: {}, tunnel: false});
     }
     current = sessions.get(key);
-    current.host = item.host;
+    updateTunnel(item);
     render(current);
   }
 
@@ -65,6 +102,7 @@ const mirrors = (() => {
       s.report = null;
       s.results = {};
     }
+    const generation = s.generation;
     const report = await request(s, action);
     s.report = report;
     s.results = {};
@@ -73,10 +111,15 @@ const mirrors = (() => {
       for (const row of s.report.health.rows.filter(row => row.tool)) {
         s.results[row.tool] = Object.fromEntries([row.direct, ...row.mirrors].map(r => [r.url, r]));
       }
+      s.expiredBecause = '';
     }
     s.scannedAt = new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
     await refresh();
     s.host = hosts.find(entry => entry.host.id === s.id)?.host || s.host;
+    if (report.health && (generation !== s.generation || refreshError ||
+        report.health.tunnel !== (hosts.find(entry => entry.host.id === s.id)?.status === 'connected'))) {
+      expire(s, '体检期间主机或隧道状态发生变化');
+    }
   }
   scanButton.onclick = () => {
     const s = current;
@@ -173,8 +216,8 @@ const mirrors = (() => {
     status.hidden = !s.error && !s.busy && !s.notice;
     status.classList.toggle('error', !!s.error);
     status.textContent = s.error || s.busy || s.notice || '';
-    scanButton.disabled = !!s.busy;
-    scanButton.hidden = (s.view || 'sources') !== 'sources';
+    resetButton.disabled = scanButton.disabled = !!s.busy;
+    resetButton.hidden = scanButton.hidden = (s.view || 'sources') !== 'sources';
     for (const button of views.querySelectorAll('button')) {
       button.setAttribute('aria-pressed', String((s.view || 'sources') === button.dataset.view));
       button.disabled = !!s.busy;
@@ -214,8 +257,12 @@ const mirrors = (() => {
     $('mirror-dialog-title').textContent = title;
     $('mirror-dialog-note').textContent = note;
     $('mirror-dialog-fields').innerHTML = fields;
-    $('mirror-confirm').textContent = confirm;
+    $('mirror-confirm').textContent = confirm || '';
+    $('mirror-confirm').hidden = !confirm;
+    $('mirror-confirm').disabled = !confirm;
+    $('mirror-manual').textContent = '复制管理员命令';
     $('mirror-manual').hidden = !manual;
+    $('mirror-manual').disabled = !manual;
     $('mirror-manual').onclick = manual || null;
     dialog.returnValue = '';
     dialog.showModal();
@@ -249,6 +296,95 @@ const mirrors = (() => {
     render(s);
   }
 
+  async function copyAdmin(s, fields) {
+    const confirm = $('mirror-confirm');
+    const manual = $('mirror-manual');
+    const handler = manual.onclick;
+    const stillOpen = () => dialog.open && manual.onclick === handler && current === s;
+    confirm.disabled = manual.disabled = true;
+    dialog.querySelectorAll('[data-reset]').forEach(input => { input.disabled = true; });
+    try {
+      const {command} = await request(s, 'manual', fields);
+      if (!stillOpen()) return;
+      const copied = await copyText(command, '已复制，请在远程终端审阅执行，完成后重新扫描。');
+      if (copied && stillOpen()) s.notice = '仅复制了 APT 脚本，未自动写入。请在管理员终端审阅执行，再重新扫描。';
+    } catch (error) {
+      if (stillOpen()) s.error = String(error);
+    } finally {
+      if (stillOpen()) dialog.close('cancel');
+    }
+  }
+
+  resetButton.onclick = () => {
+    const s = current;
+    task(s, '正在检查当前主机可恢复的默认源…', () => resetDefaults(s));
+  };
+
+  async function resetDefaults(s) {
+    const rows = [];
+    const visible = () => current === s && activeTab === 'mirrors' && selectedId === s.id;
+    const fields = tool => ({tool, mode:'reset', url:'', venv: tool === 'pip' ? s.venv : ''});
+    // Keep APT privileged writes and unprivileged pip operations in separate transactions.
+    for (const tool of Object.keys(labels)) {
+      if (!visible()) return;
+      try {
+        const plan = await request(s, 'preview', fields(tool));
+        rows.push({...plan, tool});
+      } catch (error) { rows.push({tool, message:String(error)}); }
+    }
+    if (!visible()) return;
+    const apt = rows.find(row => row.tool === 'apt' && row.token);
+    const ready = rows.some(row => row.token);
+    const content = rows.map(row => {
+      const scope = row.tool === 'apt' ? '全机 · 需要管理员权限' : s.venv || '当前用户';
+      return `<section class="net-preview">
+        <label><input type="checkbox" data-reset="${row.tool}" ${row.token ? 'checked' : 'disabled'}>
+          <span>${labels[row.tool]} · ${esc(scope)}<small>${row.token ? esc(row.url) : '跳过 · ' + esc(row.message)}</small></span>
+        </label>
+        ${(row.changes || []).map(change => `<p>${esc(change)}</p>`).join('')}
+        ${(row.warnings || []).map(warning => `<p class="net-bad">${esc(warning)}</p>`).join('')}
+      </section>`;
+    }).join('');
+    const note = '恢复默认仅处理软件源，不修改 Shell 或环境变量。APT 切回官方源并注释重复项，保留安全更新、签名和第三方仓库。pip 清除所选范围的索引设置。各项先直连官方源，无法访问时不写入。备份后更新 APT 索引或模拟 pip 安装，验证失败只回滚该项。';
+    const choice = modal(`恢复默认软件源 · ${s.host.name}`, note, content,
+      ready ? '确认恢复默认' : '', apt ? () => copyAdmin(s, {...fields('apt'), token:apt.token}) : null);
+    const selected = tool => dialog.querySelector(`[data-reset="${tool}"]`).checked;
+    if (apt) $('mirror-manual').textContent = '仅复制 APT 管理员命令';
+    for (const input of dialog.querySelectorAll('[data-reset]')) {
+      input.onchange = () => {
+        $('mirror-confirm').disabled = !rows.some(row => row.token && selected(row.tool));
+        $('mirror-manual').hidden = !apt || !selected('apt');
+      };
+    }
+    if (!await choice || !visible()) return;
+    const chosen = rows.filter(row => row.token && selected(row.tool));
+    if (!chosen.length) return;
+    const results = [];
+    let failed = false;
+    for (const row of chosen) {
+      const host = hosts.find(item => item.host.id === s.id)?.host;
+      if (!visible() || !host || sessionKey(host) !== s.key) {
+        results.push('主机已切换，后续项目未执行');
+        failed = true;
+        break;
+      }
+      const label = labels[row.tool];
+      s.busy = `正在恢复并验证 ${label} 默认源…`;
+      render(s);
+      try {
+        const result = await request(s, 'apply', {...fields(row.tool), token:row.token});
+        results.push(label + ' · ' + result.message);
+        delete s.choices[row.tool];
+      } catch (error) {
+        failed = true;
+        results.push(label + ' · ' + String(error));
+      }
+    }
+    try { if (visible()) await scan(s); }
+    catch { failed = true; results.push('请重新扫描以核对结果'); }
+    s[failed ? 'error' : 'notice'] = results.join('。');
+  }
+
   async function preview(s, mode) {
     const name = {set: '应用镜像', clean: '清理配置', restore: '恢复原配置'}[mode];
     const apt = s.tool === 'apt';
@@ -260,16 +396,9 @@ const mirrors = (() => {
       (mode === 'restore' ? '恢复首次修改前的文件。' + (apt ? '恢复后请重新运行 apt-get update。' : '')
         : '先备份再写入，验证失败会回滚文件。' + (apt ? '将运行 apt-get update，不升级软件。'
           : mode === 'clean' ? '将移除所列索引设置，保留其他选项。' : '将使用 pip 模拟安装。'));
-    const manual = async () => {
-      try {
-        const {command} = await request(s, 'manual', fields);
-        await copyText(command, '已复制，请在远程终端审阅执行，完成后重新扫描。');
-        dialog.close('cancel');
-        s.notice = '在管理员终端核对并执行复制的脚本后，请重新扫描。';
-      } catch (error) { dialog.close('cancel'); s.error = String(error); }
-    };
     const answer = await modal(`${labels[s.tool]} · ${name} · ${s.host.name}`, note,
-      plan.changes.map(line => `<p>${esc(line)}</p>`).join(''), '确认' + name, apt ? manual : null);
+      plan.changes.map(line => `<p>${esc(line)}</p>`).join(''), '确认' + name,
+      apt ? () => copyAdmin(s, fields) : null);
     if (!answer || current !== s || activeTab !== 'mirrors') return;
     s.busy = '正在处理并核验远程配置，请勿关闭应用…';
     render(s);
@@ -337,7 +466,9 @@ PROXYGO_APT`;
       if (act === 'test') {
         return task(s, '正在从服务器请求索引并校验内容…', async () => {
           const urls = i === undefined ? list.map(v => v.url) : [list[i].url];
+          const generation = s.generation;
           const {results} = await request(s, 'test', {urls, tunnel: s.tunnel});
+          if (generation !== s.generation) throw Error('主机或隧道状态已变化，请重新测速');
           const saved = s.results[s.tool] ||= {};
           for (const result of results) saved[result.url] = result;
         });
@@ -359,8 +490,5 @@ PROXYGO_APT`;
     selectView('templates');
     return network.click(current, {dataset:{net:'prepare'}});
   }
-  function updateTunnel(item) {
-    if (current?.view === 'health' && current.id === item.host.id) open(item);
-  }
-  return {open, selectView, initialize, updateTunnel, templates:network.templates};
+  return {open, selectView, selectHost, initialize, updateTunnel, templates:network.templates};
 })();

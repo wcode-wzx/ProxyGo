@@ -116,10 +116,12 @@ async function copyText(text, success) {
     try {
       if (!document.execCommand('copy')) throw Error();
     } catch {
-      return message('无法写入剪贴板，请手动复制 ' + text, true);
+      message('无法写入剪贴板，请手动复制 ' + text, true);
+      return false;
     } finally { input.remove(); }
   }
   message(success);
+  return true;
 }
 function copyProxyEnvironment(host) {
   return copyText(proxyEnvironment(host), '目标环境变量已复制');
@@ -151,6 +153,7 @@ function setTab(name) {
     $('id').value = '';
     document.querySelectorAll('.host-item').forEach((item) => item.classList.remove('selected'));
   }
+  mirrors.selectHost(selectedId);
   $('welcome').hidden = !overview;
   $('editor').hidden = overview || name === 'connections';
   tabs.forEach(tab => {
@@ -472,7 +475,7 @@ async function refresh() {
     $('last-refresh').textContent = `刚刚同步 · ${new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}`;
     const current = hosts.find(item => item.host.id === selectedId);
     if (current) updateActions(current);
-    if (current && sidebarChanged && activeTab === 'mirrors') mirrors.updateTunnel(current);
+    if (current) mirrors.updateTunnel(current);
   } catch (error) {
     if (version !== refreshVersion) return;
     $('last-refresh').textContent = '同步失败';

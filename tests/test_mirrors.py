@@ -1,6 +1,7 @@
 """Offline mirror-agent tests. All file mutations use temp directories."""
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -37,6 +38,7 @@ class MirrorTests(unittest.TestCase):
 
     def apt(self):
         tool = m.Apt(INFO, self.root)
+        tool.available = True
         tool.store = self.root / 'apt-backups'
         return tool
 
@@ -76,6 +78,150 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(self.sources.read_bytes(), LINE + b'# ' + LINE)
         self.perform(self.apt())
         self.assertEqual(path.read_bytes(), block + b'\n' + block.replace(b' bookworm-security', b'') + b'Enabled: no\n')
+
+    def test_reset_returns_apt_to_official_and_keeps_third_party(self):
+        mirror = b'deb https://mirrors.tuna.tsinghua.edu.cn/debian bookworm main\n'
+        third_party = b'deb https://repo.example.org/debian bookworm main\n'
+        self.sources.write_bytes(mirror + third_party)
+        self.perform(self.apt(), 'reset', '')
+        self.assertEqual(self.sources.read_bytes(),
+                         b'deb https://deb.debian.org/debian/ bookworm main\n' + third_party)
+
+    def test_reset_removes_pip_indexes_but_preserves_unrelated_options(self):
+        target = m.Pip().target
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'[global]\nindex-url=https://mirrors.tuna.example/simple\n'
+                           b'extra-index-url=https://extra.example/simple\nno-index=true\ntimeout=8\n')
+        self.perform(m.Pip(), 'reset', '')
+        self.assertEqual(target.read_bytes(), b'[global]\ntimeout=8\n')
+
+    def test_reset_apt_deb822_normalized_duplicates_and_manual_items(self):
+        path = self.parts / 'sources.sources'
+        mirror = b'Types: deb\nURIs: https://mirrors.ustc.edu.cn/debian\nSuites: bookworm\nComponents: main\nSigned-By: /key.gpg\n'
+        other = mirror.replace(b'mirrors.ustc.edu.cn', b'mirrors.aliyun.com')
+        disabled = mirror + b'Enabled: no\n'
+        third = mirror.replace(b'mirrors.ustc.edu.cn', b'unknown.example')
+        original = b'\n'.join([mirror, other, disabled, third])
+        path.write_bytes(original)
+        preview = m.Transaction(self.apt(), 'device').reset_preview()
+        self.assertIn('unknown.example', str(preview['warnings']))
+        self.assertIn('注释重复项', str(preview['changes']))
+        self.assertFalse(self.apt().store.exists())
+        self.assertEqual(path.read_bytes(), original)
+        self.perform(self.apt(), 'reset', '')
+        self.assertTrue(path.read_bytes().startswith(mirror.replace(b'mirrors.ustc.edu.cn/debian', b'deb.debian.org/debian/')))
+        self.assertIn(b'# URIs: https://mirrors.aliyun.com/debian', path.read_bytes())
+        self.assertTrue(path.read_bytes().endswith(disabled + b'\n' + third))
+        self.assertNotIn('token', m.Transaction(self.apt(), 'device').reset_preview())
+        self.perform(self.apt(), 'restore', '')
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_reset_checks_owner_stale_preview_and_preserves_first_backup(self):
+        self.perform(self.apt())
+        with self.assertRaisesRegex(m.Problem, '归属冲突'):
+            self.plan(self.apt(), 'reset', '', owner='other')
+        with self.assertRaisesRegex(m.Problem, '不接受'):
+            self.plan(self.apt(), 'reset', 'https://other.example')
+        args = self.plan(self.apt(), 'reset', '')
+        changed = self.sources.read_bytes()
+        self.sources.write_bytes(changed + b'# external\n')
+        with self.assertRaisesRegex(m.Problem, '外部修改'):
+            m.apply(self.apt(), 'device', args)
+        self.sources.write_bytes(changed)
+        m.probe.return_value = dict(error='DNS 解析失败')
+        with self.assertRaisesRegex(m.Problem, '预检'):
+            m.apply(self.apt(), 'device', args)
+        self.assertEqual(self.sources.read_bytes(), changed)
+        m.probe.return_value = dict(ms=1)
+        self.perform(self.apt(), 'reset', '')
+        m.Apt.verify.assert_called_with('reset', 'https://deb.debian.org/debian')
+        self.perform(self.apt(), 'restore', '')
+        self.assertEqual(self.sources.read_bytes(), LINE)
+
+    def test_reset_no_replacement_for_unknown_apt(self):
+        original = b'deb https://unknown.example/debian bookworm main\n'
+        self.sources.write_bytes(original)
+        with self.assertRaisesRegex(m.Problem, '未发现可安全恢复'):
+            m.Transaction(self.apt(), 'device').reset_preview()
+        self.assertFalse(self.apt().store.exists())
+        self.assertEqual(self.sources.read_bytes(), original)
+
+    def test_reset_without_apt_get_cannot_offer_a_write(self):
+        apt = self.apt()
+        apt.available = False
+        with self.assertRaisesRegex(m.Problem, 'apt-get'):
+            m.Transaction(apt, 'device').reset_preview()
+        self.assertFalse(apt.store.exists())
+        self.assertEqual(self.sources.read_bytes(), LINE)
+
+    def test_reset_pip_legacy_and_xdg_together_rollback_and_redaction(self):
+        target = m.Pip().target
+        legacy = self.root / '.pip/pip.conf'
+        before = {target: b'[global]\r\nindex_url=https://user:secret@host/simple\r\nno_index=1\r\ntimeout=3\r\n',
+                  legacy: b'[install]\nindex-url=https://a.org/simple\nindex-url=https://b.org/simple\nretries=3\n'}
+        for path, raw in before.items():
+            path.parent.mkdir(parents=True)
+            path.write_bytes(raw)
+        plan = m.Transaction(m.Pip(), 'device').reset_preview()
+        self.assertEqual(len(plan['changes']), 4)
+        self.assertNotIn('secret', json.dumps(plan))
+        self.assertEqual(plan['url'], PYPI)
+        self.assertFalse(m.Pip().store.exists())
+        m.Pip.verify.side_effect = m.Problem('索引被覆盖')
+        with self.assertRaisesRegex(m.Problem, '已回滚'):
+            self.perform(m.Pip(), 'reset', '')
+        self.assertEqual(m.Pip().files, before)
+        m.Pip.verify.side_effect = None
+        self.perform(m.Pip(), 'reset', '')
+        m.Pip.verify.assert_called_with('reset', PYPI)
+        self.assertEqual(target.read_bytes(), b'[global]\r\ntimeout=3\r\n')
+        self.assertEqual(legacy.read_bytes(), b'[install]\nretries=3\n')
+        self.assertNotIn('token', m.Transaction(m.Pip(), 'device').reset_preview())
+        self.perform(m.Pip(), 'restore', '')
+        self.assertEqual(m.Pip().files, before)
+
+    def test_reset_pip_blocks_external_overrides_and_ambiguous_values(self):
+        target = m.Pip().target
+        target.parent.mkdir(parents=True)
+        target.write_text('[global]\nindex-url=https://custom.org/simple\n')
+        with patch.dict(os.environ, {'PIP_EXTRA_INDEX_URL': 'https://user:private@host/simple'}):
+            with self.assertRaisesRegex(m.Problem, 'PIP_EXTRA_INDEX_URL') as err:
+                self.plan(m.Pip(), 'reset', '')
+            self.assertNotIn('private', str(err.exception))
+        target.write_text('[global]\nextra-index-url=\n  https://a.org/simple\n')
+        with self.assertRaisesRegex(m.Problem, '折行|多行'):
+            self.plan(m.Pip(), 'reset', '')
+        self.assertFalse(m.Pip().store.exists())
+
+    def test_reset_without_pip_skips_even_when_a_configuration_exists(self):
+        target = m.Pip().target
+        target.parent.mkdir(parents=True)
+        original = b'[global]\nindex-url=https://other.example/simple\n'
+        target.write_bytes(original)
+        with patch.object(m, 'command', return_value=subprocess.CompletedProcess([], 1)) as cmd:
+            with self.assertRaisesRegex(m.Problem, '无法运行 pip'):
+                m.Transaction(m.Pip(), 'device').reset_preview()
+            self.assertEqual(cmd.call_args[0][0][-1], '--version')
+            self.assertEqual(cmd.call_args[1]['env']['PIP_CONFIG_FILE'], os.devnull)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertFalse(m.Pip().store.exists())
+
+    def test_reset_venv_does_not_edit_user_configuration(self):
+        venv = self.root / 'env'
+        (venv / 'bin').mkdir(parents=True)
+        (venv / 'pyvenv.cfg').touch()
+        (venv / 'bin/python').symlink_to(sys.executable)
+        target = venv / 'pip.conf'
+        target.write_text('[global]\nno-index=yes\n')
+        user = m.Pip().target
+        user.parent.mkdir(parents=True)
+        user.write_text('[global]\nindex-url=https://private.org/simple\n')
+        with self.assertRaisesRegex(m.Problem, '其他作用域'):
+            self.plan(m.Pip(str(venv)), 'reset', '')
+        user.write_text('[global]\ntimeout=4\n')
+        self.perform(m.Pip(str(venv)), 'reset', '')
+        self.assertEqual(user.read_text(), '[global]\ntimeout=4\n')
+        self.assertEqual(target.read_text(), '[global]\n')
 
     def test_foreign_owner_modified_files_and_stale_preview(self):
         args = self.plan(self.apt())
@@ -359,6 +505,88 @@ class MirrorTests(unittest.TestCase):
         self.assertFalse(self.apt().valid(b'<html>200</html>'))
         self.assertFalse(m.Pip().valid(b'<html>200</html>'))
         self.assertTrue(m.Pip().valid(b'<a href="../../pip-24.0.tar.gz#something">pip</a>'))
+
+
+class TransportTests(unittest.TestCase):
+    def standalone(self, fake_curl=''):
+        script = Path(m.__file__).with_name('proxy_check.sh').read_text()
+        # No external programs are available. The fake reports each call on stderr.
+        if fake_curl:
+            fake_curl = 'curl() { echo "call $*" >&2; ' + fake_curl + '; }\n'
+        return subprocess.run(['/bin/sh', '-s', '--', 'http://127.0.0.1:18080', PYPI],
+                              env={'PATH': '/nonexistent'}, input=fake_curl + script,
+                              capture_output=True, text=True, encoding='utf-8', timeout=5)
+
+    def test_standalone_uses_explicit_proxy_and_times_first_byte(self):
+        first = self.standalone()
+        self.assertNotEqual(first.returncode, 0)
+        self.assertIn('未尝试直连', first.stderr)
+        success = 'echo "204 0.2 200 0.01 0.1"'
+        for prefix, count in [('', 1), ('if [ "$attempt" = 1 ]; then echo "000 0 200 0.01 0"; return 28; fi; ', 2)]:
+            result = self.standalone(prefix + success)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, '0.2\n')
+            self.assertEqual(result.stderr.count('call '), count)
+            self.assertEqual(result.stderr.count('--proxy http://127.0.0.1:18080 --noproxy  --connect-timeout 15 --max-time 20'), count)
+
+    def test_standalone_retries_only_transient_failures(self):
+        for metrics, code, reason, count in [
+                ('000 0 407 0.01 0', 56, '代理需要认证', 1),
+                ('407 0.2 000 0.01 0', 0, '代理需要认证', 1),
+                ('000 0 200 0.01 0', 60, '证书校验失败', 1),
+                ('404 0.1 200 0.01 0.08', 0, 'HTTP 404', 1),
+                ('000 0 000 0 0', 28, '代理连接超时', 2),
+                ('000 0 200 0.01 0', 28, '代理或 TLS 握手超时', 2),
+                ('000 0 200 0.01 0.05', 28, '等待响应超时', 2),
+                ('200 0.1 200 0.01 0.05', 28, '下载超时', 2),
+                ('503 0.1 200 0.01 0.05', 0, 'HTTP 503', 2),
+                ('000 0 200 0.01 0.05', 92, 'HTTP/2 连接中断', 2)]:
+            with self.subTest(reason=reason, metrics=metrics):
+                result = self.standalone('echo "' + metrics + '"; return ' + str(code))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stderr.count('call '), count)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual('已重试' in result.stderr, count == 2)
+
+    def test_no_curl_does_not_leak_proxy_tests_to_direct(self):
+        with patch.object(m.shutil, 'which', return_value=None), patch.object(m, 'direct_sample') as direct:
+            for proxy in ('socks5h://127.0.0.1:18080', 'http://127.0.0.1:18080'):
+                for result in (m.web_probe(PYPI, proxy), m.probe(m.Pip(), PYPI, proxy)):
+                    self.assertIn('需要远端 curl', result['error'])
+                    self.assertFalse(result.get('retryable'))
+            direct.assert_not_called()
+            direct.return_value = (b'', 503, .15, .3, 0)
+            self.assertEqual(m.web_probe(PYPI, ''), dict(error='HTTP 503', retryable=True))
+            self.assertIn('HTTP 503', m.probe(m.Pip(), PYPI)['error'])
+            direct.return_value = (b'', 204, .15, .3, 0)
+            self.assertEqual(m.web_probe(PYPI, ''), dict(ms=150))
+
+    def test_direct_curl_timeout_stages_and_limits(self):
+        for metrics, reason in [(b'0 0 5 0 0 0', '连接超时'), (b'0 0 5 0 .1 0', 'TLS 握手超时'),
+                                (b'0 0 12 0 .1 .2', '等待响应超时'), (b'200 1 12 0 .1 .2', '下载超时')]:
+            result = m.subprocess.CompletedProcess([], 28, b'\n' + metrics)
+            with patch.object(m.shutil, 'which', return_value='/bin/curl'), patch.object(m, 'command', return_value=result) as cmd:
+                self.assertEqual(m.web_probe(PYPI, '')['error'], reason)
+                self.assertEqual(m.probe(m.Pip(), PYPI)['error'], reason)
+                args = cmd.call_args[0][0]
+                self.assertEqual(args[args.index('--connect-timeout') + 1], '5')
+                self.assertEqual(args[args.index('--max-time') + 1], '12')
+
+    def test_direct_urllib_failures_and_proxy_mirror_retries(self):
+        with patch.object(m.shutil, 'which', return_value=None), patch.object(m.urllib.request, 'build_opener') as opener:
+            for failure, reason in [(m.socket.timeout(), '连接超时'), (m.socket.gaierror(), 'DNS 解析失败'),
+                                    (m.ssl.SSLCertVerificationError(), '证书校验失败'), (m.ssl.SSLError(), 'TLS 握手失败')]:
+                opener.return_value.open.side_effect = m.urllib.error.URLError(failure)
+                result = m.web_probe(PYPI, '')
+                self.assertEqual(result['error'], reason)
+                self.assertEqual(bool(result.get('retryable')), reason != '证书校验失败')
+                opener.return_value.open.assert_called_with(PYPI, timeout=5)
+        route = 'http://127.0.0.1:18080'
+        with patch.object(m, 'platform_info', return_value=INFO), patch.object(m, 'probe') as check:
+            check.side_effect = [dict(error='连接中断', retryable=True), dict(ms=55)]
+            result = m.execute(dict(device='dev', host='test', venv='', action='test', tool='pip', urls=[PYPI], proxy=route))
+            self.assertEqual(result['results'], [dict(url=PYPI, ms=55, firstError='连接中断')])
+            self.assertEqual([call.args[-1] for call in check.call_args_list], [route, route])
 
 
 if __name__ == '__main__':

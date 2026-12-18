@@ -31,6 +31,7 @@
 .mirror-candidate .mirror-pill { line-height: 1.6; }
 .mirror-link { padding: 4px 5px; color: #93bcfa; background: transparent; font-size: 12px; }
 .mirror-link:hover:enabled { color: white; background: #213955; border-radius: 5px; }
+.warning-action { color: #f1bf81; }
 .mirror-link.star { font-size: 16px; }
 .mirror-link.star[aria-pressed=true] { color: var(--orange); }
 .mirror-section select { width: auto; height: 32px; padding: 4px 8px; font-size: 12px; }
@@ -96,3 +97,4 @@
   .net-grid { font-size: 11px; gap: 6px; }
   .net-grid .mirror-link { font-size: 11px; }
 }
+.net-expired > div:nth-child(-n+4) { opacity: .58; }

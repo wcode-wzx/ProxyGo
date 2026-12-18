@@ -59,6 +59,14 @@ pub(crate) struct Request {
 
 impl Request {
     fn validate(&self) -> Result<(), String> {
+        if matches!(
+            self.action,
+            Action::Preview | Action::Apply | Action::Manual
+        ) && (!matches!(self.mode.as_str(), "set" | "clean" | "restore" | "reset")
+            || (self.mode == "reset" && !self.url.is_empty()))
+        {
+            return Err("镜像源操作或目标地址无效，请重新预览".into());
+        }
         if !self.focus.is_empty()
             && (self.action != Action::Health
                 || !(matches!(self.focus.as_str(), "apt" | "pip")
@@ -382,6 +390,37 @@ mod tests {
                 Ok("{}".into())
             });
             assert_eq!(outcome.is_ok(), valid);
+        }
+        assert!(get_host(&state, &h.id).unwrap().applied_changes.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_requires_a_preview_and_only_apt_writes_use_admin() {
+        let root = std::env::temp_dir().join(now_id("mirror-reset"));
+        let state = AppState::new(root.join("config.json"));
+        let h = host();
+        save_host_config(h.clone(), &state).unwrap();
+        for (action, tool, expected) in [
+            ("preview", "apt", RUN),
+            ("preview", "pip", RUN),
+            ("apply", "apt", ADMIN),
+            ("apply", "pip", RUN),
+        ] {
+            let mut req = request(action, tool);
+            req.mode = "reset".into();
+            assert!(req.validate().is_err(), "custom URL accepted for reset");
+            req.url.clear();
+            req.token.clear();
+            if action == "apply" {
+                assert!(req.validate().is_err());
+                req.token = "a".repeat(64);
+            }
+            operation(&state, &h.id, req, |_, cmd, _| {
+                assert_eq!(cmd, expected);
+                Ok(json!({"managed":false}).to_string())
+            })
+            .unwrap();
         }
         assert!(get_host(&state, &h.id).unwrap().applied_changes.is_empty());
         std::fs::remove_dir_all(root).unwrap();

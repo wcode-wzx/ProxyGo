@@ -21,7 +21,7 @@
         <button id="import-hosts" class="import-host"><span>⇩</span>从 SSH Config 导入</button>
         <div class="sidebar-footer">
           <button id="open-startup" class="startup-button" type="button"><span aria-hidden="true">⚙</span> 启动与后台</button>
-          <span><span class="version-dot"></span> ProxyGo 0.2.0</span><span>作者：wcode-wzx</span><a href="https://github.com/wcode-wzx/ProxyGo" target="_blank" rel="noreferrer">GitHub · wcode-wzx/ProxyGo</a></div>
+          <span><span class="version-dot"></span> ProxyGo 0.2.1</span><span>作者：wcode-wzx</span><a href="https://github.com/wcode-wzx/ProxyGo" target="_blank" rel="noreferrer">GitHub · wcode-wzx/ProxyGo</a></div>
       </aside>
 
       <main class="main-content">
@@ -83,7 +83,10 @@
             <section id="tab-mirrors" class="tab-panel" data-panel="mirrors" hidden>
               <div class="mirror-heading">
                 <div><h2>镜像源管理</h2><p id="mirror-system">通过 SSH 检测远程 Linux 环境</p></div>
-                <button id="mirror-scan" class="secondary-button small">扫描配置</button>
+                <div class="mirror-actions">
+                  <button id="mirror-reset" data-act="reset" class="mirror-link warning-action">一键恢复默认</button>
+                  <button id="mirror-scan" class="secondary-button small">扫描配置</button>
+                </div>
               </div>
               <div id="mirror-views" role="group" aria-label="镜像源工作区">
                 <button data-view="sources" aria-pressed="true">源配置</button>

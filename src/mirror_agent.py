@@ -3,6 +3,7 @@ import ast
 import configparser
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -70,7 +71,7 @@ def diagnostic(result, fallback):
         ((b'could not resolve', b'temporary failure resolving', b'name resolution'), 'DNS 解析失败'),
         ((b'timed out', b'timeout'), '连接超时'),
         ((b'no such option: --dry-run',), '当前 pip 不支持模拟安装，请先升级 pip'),
-        ((b'no matching distribution',), '仓库没有适用于该 Python 版本的安装包'),
+        ((b'no matching distribution',), '未找到兼容的软件包，请检查索引连接和 Python 版本'),
     ]:
         if any(key in detail for key in needles):
             return reason
@@ -115,14 +116,27 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-# Match the standalone proxy check. Keep direct checks short on restricted networks.
-PROXY_TIMEOUTS = (15, 20)
-DIRECT_TIMEOUTS = (5, 12)
+# Keep every HTTP implementation on the same timeout budget. The first value
+# is the connection/TLS budget and the second value is the complete request
+# budget. The proxy has a larger budget because it includes the SSH hop.
+NETWORK_TIMEOUTS = {
+    'proxy': (15, 20),
+    'direct': (5, 12),
+}
 PROXY_WORKERS = 2
+TRANSIENT_HTTP = (408, 502, 503, 504)
+
+
+def timeout_label(proxy, tcp, tls, first):
+    if not tcp:
+        return '代理连接超时' if proxy else '连接超时'
+    if not tls:
+        return '代理或 TLS 握手超时' if proxy else 'TLS 握手超时'
+    return '下载超时' if first else '等待响应超时'
 
 
 def curl_sample(url, proxy, index):
-    connect, total = PROXY_TIMEOUTS if proxy else DIRECT_TIMEOUTS
+    connect, total = NETWORK_TIMEOUTS['proxy' if proxy else 'direct']
     output = [] if index else ['-D', '-', '-o', os.devnull]
     stats = '\n%{http_code} %{time_starttransfer} %{time_total} %{http_connect} %{time_connect} %{time_appconnect}'
     args = ['curl', '-q', '-gsSL', '--proto', '=https', '--proto-redir', '=https',
@@ -138,12 +152,9 @@ def curl_sample(url, proxy, index):
         if tunnel == b'407':
             raise Problem('代理需要认证')
         if tunnel.startswith((b'4', b'5')):
-            error = TransientProbe if tunnel in (b'408', b'502', b'503', b'504') else Problem
+            error = TransientProbe if int(tunnel) in TRANSIENT_HTTP else Problem
             raise error('代理返回 HTTP ' + tunnel.decode())
-        timeout = '请求超时'
-        if proxy and len(values) == 6:
-            timeout = ('代理连接超时' if not float(tcp) else '代理或 TLS 握手超时' if not float(tls)
-                       else '等待响应超时' if not float(first) else '下载超时')
+        timeout = timeout_label(proxy, float(tcp), float(tls), float(first))
         errors = {5: '代理解析失败', 6: 'DNS 解析失败', 7: '代理端口连接失败' if proxy else '连接失败',
                   18: '响应不完整', 28: timeout, 35: 'TLS 握手失败', 52: '未收到响应',
                   55: '发送失败', 56: '连接中断', 92: 'HTTP/2 连接中断'}
@@ -152,56 +163,111 @@ def curl_sample(url, proxy, index):
         raise Problem({60: '证书校验失败', 63: '索引超过 1 MiB 的测试上限' if index else '响应超过测试上限',
                        97: '代理握手失败'}.get(proc.returncode, '网络请求失败'))
     require(len(values) == 6, '未收到有效测速结果')
-    if code in (b'408', b'502', b'503', b'504'):
-        raise TransientProbe('HTTP ' + code.decode())
     return data, int(code), float(first), float(elapsed)
 
 
-def sample(url, proxy):
-    limit = 1024 * 1024
-    if shutil.which('curl'):
-        body, status, first, total = curl_sample(url, proxy, index=True)
-        require(status == 200, 'HTTP ' + str(status))
-        return body, first, total
-    require(not proxy, "代理测速需要远端 curl")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), SafeRedirect())
+def direct_sample(url, index, limit):
+    """urllib fallback for direct HTTPS only. Never let NO_PROXY redirect a tunnel probe."""
+    connect, total = NETWORK_TIMEOUTS['direct']
     start = time.monotonic()
-    with opener.open(url, timeout=8) as response:
-        first = time.monotonic() - start
-        body = response.read(limit + 1)
-        require(len(body) <= limit, "索引超过 1 MiB 的测试上限")
-        return body, first, time.monotonic() - start
+    deadline = start + total
+    phase = '连接超时'
+    transport = None
+
+    def remaining(end):
+        seconds = end - time.monotonic()
+        if seconds <= 0:
+            raise TransientProbe(phase)
+        return seconds
+
+    class Connection(http.client.HTTPSConnection):
+        def connect(self):
+            nonlocal phase, transport
+            phase = '连接超时'
+            end = min(deadline, time.monotonic() + connect)
+            self.timeout = remaining(end)
+            http.client.HTTPConnection.connect(self)
+            phase = 'TLS 握手超时'
+            self.sock.settimeout(remaining(end))
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
+            transport = self.sock
+            phase = '等待响应超时'
+            self.sock.settimeout(remaining(deadline))
+
+    class DirectHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(Connection, req)
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), SafeRedirect(), DirectHandler())
+    try:
+        try:
+            response = opener.open(url, timeout=connect)
+        except urllib.error.HTTPError as error:
+            with error:
+                elapsed = time.monotonic() - start
+                return bytes(error.headers), error.code, elapsed, elapsed, 0
+        with response:
+            first = time.monotonic() - start
+            remaining(deadline)
+            phase = '下载超时'
+            body = bytearray()
+            while not response.isclosed() and len(body) <= limit:
+                transport.settimeout(remaining(deadline))
+                chunk = response.read1(min(65536, limit + 1 - len(body)))
+                if not chunk:
+                    break
+                body.extend(chunk)
+            remaining(deadline)
+            if len(body) <= limit and response.length:
+                raise TransientProbe('响应不完整')
+            data = bytes(body) if index else bytes(response.headers)
+            return data, response.status, first, time.monotonic() - start, len(body)
+    except (OSError, http.client.HTTPException) as error:
+        reason = getattr(error, 'reason', error)
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            raise Problem('证书校验失败')
+        if isinstance(reason, ssl.SSLError):
+            raise TransientProbe('TLS 握手失败')
+        if isinstance(reason, (socket.timeout, TimeoutError)):
+            raise TransientProbe(phase)
+        if isinstance(reason, socket.gaierror):
+            raise TransientProbe('DNS 解析失败')
+        if isinstance(reason, (ConnectionResetError, http.client.RemoteDisconnected)):
+            raise TransientProbe('连接中断')
+        if isinstance(reason, http.client.IncompleteRead):
+            raise TransientProbe('响应不完整')
+        raise TransientProbe('连接失败')
 
 
-def network_error(error):
-    reason = getattr(error, 'reason', error)
-    if isinstance(reason, ssl.SSLError):
-        return '证书校验失败'
-    if isinstance(reason, socket.gaierror):
-        return 'DNS 解析失败'
-    if isinstance(reason, (socket.timeout, TimeoutError)):
-        return '连接超时'
-    if isinstance(reason, ConnectionRefusedError):
-        return '连接被拒绝'
-    if isinstance(reason, ConnectionResetError):
-        return '连接被重置'
-    return '地址无效或连接失败'
+def fetch(url, proxy, index):
+    limit = (1 if index else 4) * 1024 * 1024
+    if shutil.which('curl'):
+        data, status, first, total = curl_sample(url, proxy, index)
+        size = len(data)
+    else:
+        require(not proxy, '代理测速需要远端 curl，未尝试直连')
+        data, status, first, total, size = direct_sample(url, index, limit)
+    if proxy and status == 407:
+        raise Problem('代理需要认证')
+    if status in TRANSIENT_HTTP:
+        raise TransientProbe('HTTP ' + str(status))
+    require(size <= limit, '索引超过 1 MiB 的测试上限' if index else '响应超过测试上限')
+    return data, status, first, total
 
 
 def probe(tool, url, proxy=''):
     result = dict(url=url)
     try:
-        body, first, total = sample(tool.endpoint(address(url)), proxy)
+        body, status, first, total = fetch(tool.endpoint(address(url)), proxy, index=True)
+        require(status == 200, 'HTTP ' + str(status))
         require(tool.valid(body), "内容不是预期的软件仓库索引")
         result.update(ms=round(first * 1000), kbps=round(len(body) / max(total, .001) / 1024))
     except TransientProbe as error:
         result.update(error=str(error), retryable=True)
     except Problem as error:
         result.update(error=str(error))
-    except urllib.error.HTTPError as error:
-        result.update(error='HTTP ' + str(error.code))
-    except (OSError, ValueError) as error:
-        result.update(error=network_error(error))
+    except ValueError:
+        result.update(error='镜像地址或测速结果无效')
     return result
 
 
@@ -255,6 +321,8 @@ class Apt:
                                                     if l.startswith(b'Architectures:')), []))
 
     def recognized(self, url):
+        if not url.startswith(('http://', 'https://')):
+            return False
         endpoint = re.sub(r'^https?://', '', url).rstrip('/')
         return endpoint in self.known or (self.repo == 'ubuntu' and
                 re.fullmatch(r'[a-z]{2}\.archive\.ubuntu\.com/ubuntu', endpoint))
@@ -270,6 +338,8 @@ class Apt:
                 def rewrite(line):
                     match = re.match(r'^[ \t]*(deb(?:-src)?)\s+(?:\[[^\]\n]*\]\s+)?(\S+)\s+(\S+)', line)
                     if not match:
+                        if line.strip() and not line.lstrip().startswith('#'):
+                            self.issues.append('无法识别的条目已保留，请核对 ' + path.name)
                         return line
                     return self.entry(path, line, match.span(2), [match[3]], mode, destination)
                 updated = ''.join(rewrite(line) for line in source.splitlines(True))
@@ -283,8 +353,11 @@ class Apt:
                             self.issues.append('重复字段已跳过 ' + path.name)
                             return block
                         fields[key] = field
-                    if ('uris' not in fields or 'suites' not in fields or 'types' not in fields or
-                            ('enabled' in fields and fields['enabled'][2].strip().lower() == 'no')):
+                    if 'enabled' in fields and fields['enabled'][2].strip().lower() in ('no', 'false', '0', 'off'):
+                        return block
+                    if not all(key in fields for key in ('uris', 'suites', 'types')):
+                        if fields:
+                            self.issues.append('仓库字段不完整，已保留 ' + path.name)
                         return block
                     uri = fields['uris']
                     if len(uri[2].split()) != 1 or re.search(r'(?im)^(?:uris|suites):.*\n[ \t]+\S', block):
@@ -297,7 +370,7 @@ class Apt:
             if updated != source:
                 proposed[path] = updated.encode()
         self.current = '、'.join(dict.fromkeys(self.sources)) or '未发现可管理的系统源'
-        if self.duplicates:
+        if self.duplicates and mode != 'reset':
             self.issues.append('发现 %d 条完全重复的系统源，可清理' % self.duplicates)
         if not self.sources:
             self.issues.append('仅识别匹配当前发行版的官方源、内置镜像和本设备托管的地址')
@@ -308,6 +381,8 @@ class Apt:
         url = block[start:end]
         if not self.recognized(url):
             self.layers.append([str(path), display(url) + ' · ' + ' '.join(suites) + ' · 保留'])
+            if mode == 'reset':
+                self.issues.append('其他仓库已保留，请核对 ' + str(path) + ' · ' + display(url))
             return block
         if not suites or any(s not in (self.suite, self.suite+'-updates', self.suite+'-backports')
                               for s in suites):
@@ -315,15 +390,16 @@ class Apt:
             return block
         self.layers.append([str(path), display(url) + ' · ' + ' '.join(suites)])
         self.sources.append(display(url))
-        key = block.strip()
+        # Different mirror URLs may become the same entry after normalization.
+        key = (block[:start] + destination + '/' + block[end:] if mode == 'reset' else block).strip()
         duplicate = key in self.seen
         self.seen.add(key)
         if duplicate:
             self.duplicates += 1
-            if mode == 'clean':
+            if mode in ('clean', 'reset'):
                 self.changes.append(str(path) + ' · 注释重复项 ' + display(url) + ' ' + ' '.join(suites))
                 return ''.join('# ' + line for line in block.splitlines(True))
-        if mode == 'set' and url.rstrip('/') != destination:
+        if mode in ('set', 'reset') and url.rstrip('/') != destination:
             self.changes.append(str(path) + ' · ' + ' '.join(suites) + ' · ' + display(url) + ' → ' + destination)
             return block[:start] + destination + '/' + block[end:]
         return block
@@ -335,7 +411,7 @@ class Apt:
                           'update'], timeout=120, env=dict(os.environ, LC_ALL='C'))
         if result.returncode or b'Failed to fetch' in result.stdout + result.stderr:
             raise Problem(diagnostic(result, 'APT 更新索引失败，请检查仓库和签名设置'))
-        if mode == 'set':
+        if mode in ('set', 'reset'):
             targets = command(['apt-get', 'indextargets', '--format', '$(URI)'])
             require(targets.returncode == 0 and any(line.startswith(url + '/')
                     for line in targets.stdout.decode().splitlines()), 'APT 未使用目标源，请检查 APT 配置目录和架构')
@@ -364,13 +440,18 @@ class Pip:
             self.target = root / 'pip.conf'
         self.store = (Path(venv) if venv else home) / '.proxygo/mirrors/pip'
         self.paths = [Path(p) / 'pip/pip.conf' for p in os.environ.get('XDG_CONFIG_DIRS', '/etc/xdg').split(':') if p]
-        self.paths += [Path('/etc/pip.conf'), legacy, config / 'pip/pip.conf']
+        self.paths.append(Path('/etc/pip.conf'))
+        self.system_paths = set(self.paths)
+        self.paths += [legacy, config / 'pip/pip.conf']
         if venv:
             self.paths.append(self.target)
         other = os.environ.get('PIP_CONFIG_FILE')
         if other and other != os.devnull:
             self.paths.append(Path(other))
+        # Both user locations can be active. Never cross the selected venv boundary.
         self.files = {self.target: read(self.target)}
+        if not venv and legacy != self.target:
+            self.files[legacy] = read(legacy)
 
     def endpoint(self, url):
         return url + '/pip/'
@@ -398,8 +479,9 @@ class Pip:
     def inspect(self, mode='', destination=''):
         self.layers, self.issues, self.changes = [], [], []
         self.duplicates = 0
+        external = []
         for path in dict.fromkeys(self.paths):
-            data = read(path)
+            data = self.files[path] if path in self.files else read(path)
             if data is None:
                 continue
             parser = configparser.RawConfigParser()
@@ -407,16 +489,27 @@ class Pip:
                 parser.read_string(data.decode())
             except configparser.Error:
                 self.issues.append('格式错误或键重复，请检查 ' + str(path))
+                if path not in self.files:
+                    external.append(str(path))
                 continue
             for section in ('global', 'install'):
-                for key in ('index-url', 'extra-index-url', 'no-index'):
-                    val = parser.get(section, key, fallback='')
+                if not parser.has_section(section):
+                    continue
+                for raw, val in parser.items(section):
+                    key = raw.replace('_', '-')
+                    if key not in ('index-url', 'extra-index-url', 'no-index'):
+                        continue
                     if val:
                         self.layers.append([str(path) + ' · ' + section + '.' + key, display(val)])
+                        if path not in self.files and not (
+                                (key == 'index-url' and val.rstrip('/') == destination) or
+                                (key == 'no-index' and val.lower() in ('0', 'false', 'off', 'no'))):
+                            external.append(str(path) + ' · ' + section + '.' + key)
         for key in ('PIP_INDEX_URL', 'PIP_EXTRA_INDEX_URL', 'PIP_NO_INDEX', 'PIP_CONFIG_FILE'):
             if os.environ.get(key):
                 self.layers.append([key, display(os.environ[key]) if key.endswith('URL') else '已设置'])
                 self.issues.append(key + ' 可能覆盖文件设置，请检查远程环境变量')
+                external.append(key)
         self.available = False
         self.current = '无法确定'
         try:
@@ -433,34 +526,45 @@ class Pip:
             self.issues.append(str(e))
             if mode == 'set':
                 raise
-        if mode not in ('set', 'clean'):
+        if mode not in ('set', 'clean', 'reset'):
             return {}
+        if mode == 'reset':
+            require(not external, '其他作用域或环境变量可能覆盖 PyPI，请先核对 ' + '、'.join(external[:6]))
+            require(not self.system_paths.intersection(self.files), '当前 pip 路径指向系统配置，已停止处理')
+            if not self.available:
+                # Broken or duplicate index keys can prevent even "pip config list".
+                # Check the interpreter separately so those files can still be repaired.
+                version = command([self.python, '-m', 'pip', '--version'],
+                                  env=dict(os.environ, PIP_CONFIG_FILE=os.devnull))
+                require(version.returncode == 0, '所选 Python 无法运行 pip，无法验证默认源')
         if mode == 'set':
             require(not self.no_index and not self.extra, '请先处理 no-index 或 extra-index-url，避免多源混用')
             require(not os.environ.get('PIP_INDEX_URL') and not os.environ.get('PIP_CONFIG_FILE'),
                     'PIP_INDEX_URL 或 PIP_CONFIG_FILE 覆盖了文件配置，请先处理环境变量')
-        data = self.files[self.target] or b''
-        updated = self.edit(data.decode(), mode, destination)
-        return {self.target: updated.encode()} if updated != data.decode() else {}
+        proposed = {}
+        for path in self.files if mode == 'reset' else [self.target]:
+            data = self.files[path] or b''
+            updated = self.edit(path, data.decode(), mode, destination).encode()
+            if updated != data:
+                proposed[path] = updated
+        if mode == 'reset' and not proposed:
+            require(self.available and not self.no_index and not self.extra and effective == destination,
+                    '未能确认 pip 使用默认 PyPI，请检查解释器和其他配置来源')
+        return proposed
 
-    def edit(self, text, mode, url):
+    def edit(self, path, text, mode, url):
         # Edit only unambiguous single-line options. Preserve unrelated bytes and comments.
-        parser = configparser.RawConfigParser()
+        parser = configparser.RawConfigParser(strict=mode == 'set')
         try:
             parser.read_string(text)
-        except configparser.DuplicateOptionError as error:
-            require(mode == 'clean' and error.section in ('global', 'install') and
-                    error.option.replace('_', '-') in ('index-url', 'extra-index-url'),
-                    '发现重复配置，请检查 ' + str(self.target))
-            # Each candidate must be a complete, single-line value. Parse the cleaned
-            # result strictly below to reject unresolved conflicts in unrelated keys.
-            parser = configparser.RawConfigParser(strict=False)
-            parser.read_string(text)
         except configparser.Error:
-            raise Problem('pip 配置格式错误或键重复，请先手动检查 ' + str(self.target))
+            raise Problem('pip 配置格式错误或键重复，请先手动检查 ' + str(path))
         lines = text.splitlines(True)
         section, global_at, found = '', None, False
         nl = '\r\n' if '\r\n' in text else '\n'
+        keys = 'index[-_]url|extra[-_]index[-_]url'
+        if mode == 'reset':
+            keys += '|no[-_]index'
         for i, line in enumerate(lines):
             header = re.match(r'^\s*\[([^\]]+)\]', line)
             if header:
@@ -468,18 +572,19 @@ class Pip:
                 if section == 'global':
                     global_at = i
                 continue
-            match = re.match(r'(?i)^([ \t]*)(index[-_]url|extra[-_]index[-_]url)\s*[:=]', line)
+            match = re.match(r'(?i)^([ \t]*)(' + keys + r')\s*[:=]', line)
             if not match or section not in ('global', 'install'):
                 continue
             key = match[2].lower()
             value = parser.get(section, key, fallback=None)
             require(value is not None and '\n' not in value and not match[1],
                     '已跳过缩进或折行的 pip 设置，请先手动检查')
-            if mode == 'clean':
+            if mode in ('clean', 'reset'):
                 require(i+1 == len(lines) or not re.match(r'^[ \t]+[^#;\s]', lines[i+1]),
                         '索引值可能是多行配置，请先手动检查')
                 lines[i] = ''
-                summary = '移除 ' + display(line[match.end():].strip())
+                summary = '移除 ' + (key if key.replace('_', '-') == 'no-index'
+                                     else display(line[match.end():].strip()))
             else:
                 if key.replace('_', '-') != 'index-url':
                     continue
@@ -488,7 +593,7 @@ class Pip:
                     continue
                 lines[i] = 'index-url = ' + url + nl
                 summary = display(value) + ' → ' + url
-            self.changes.append(str(self.target) + ' · ' + section + '.' + key + ' · ' + summary)
+            self.changes.append(str(path) + ' · ' + section + '.' + key + ' · ' + summary)
         if mode == 'set' and not found:
             new = 'index-url = ' + url + nl
             if global_at is None:
@@ -497,7 +602,7 @@ class Pip:
                 if not lines[global_at].endswith('\n'):
                     lines[global_at] += nl
                 lines.insert(global_at + 1, new)
-            self.changes.append(str(self.target) + ' · 新增 global.index-url → ' + url)
+            self.changes.append(str(path) + ' · 新增 global.index-url → ' + url)
         edited = ''.join(lines)
         try:
             configparser.RawConfigParser().read_string(edited)
@@ -507,11 +612,12 @@ class Pip:
 
     def verify(self, mode, url):
         effective = self.effective()
-        if mode == 'set':
+        if mode in ('set', 'reset'):
             require(effective == url and not self.no_index and not self.extra, 'pip 实际索引被其他设置覆盖')
+            # A dry run can still transfer the entire wheel. Use a small pure-Python package.
             result = command([self.python, '-m', 'pip', '--disable-pip-version-check', '--no-input',
                               '--no-cache-dir', 'install', '--dry-run', '--ignore-installed', '--no-deps',
-                              '--only-binary=:all:', '--retries', '0', '--timeout', '12', 'pip'], timeout=40)
+                              '--only-binary=:all:', '--retries', '0', '--timeout', '12', 'packaging'], timeout=40)
             if result.returncode:
                 raise Problem(diagnostic(result, 'pip 模拟安装失败，请检查网络、证书及 pip 的 --dry-run 支持'))
 
@@ -579,7 +685,7 @@ class Transaction:
 
     def plan(self, mode, url, allow_unchanged=False):
         require(not self.block, self.block)
-        require(mode in ('restore', 'clean', 'set'), '不支持的操作')
+        require(mode in ('restore', 'clean', 'set', 'reset'), '不支持的操作')
         require(mode == 'restore' or not self.active.get('pending'), '上次操作中断，请先恢复原配置')
         if mode == 'restore':
             require(self.active, "没有可以恢复的备份")
@@ -587,16 +693,29 @@ class Transaction:
                        for path, rec in self.active['files'].items()]
             self.proposed = {}
         else:
-            if mode == 'set':
+            if mode in ('set', 'reset'):
+                if mode == 'reset':
+                    require(not url, '恢复默认配置不接受自定义地址')
+                    url = self.tool.candidates[0]['url']
                 url = address(url)
             self.proposed = self.tool.inspect(mode, url)
+            if mode == 'reset' and self.tool.name == 'apt':
+                require(self.tool.available, '未找到 apt-get，无法验证默认源')
+                require(self.tool.sources, '未发现可安全恢复的系统源，请手动核对 APT 仓库和发行代号')
             if allow_unchanged and not self.proposed:
                 return None
             require(self.proposed, '当前配置无需更改，或没有可安全处理的条目')
             changes = self.tool.changes
         require(len(changes) <= 80, '变更过多，请先手动核对配置')
         context = [self.owner, self.state, self.hashes, mode, url, changes, getattr(self.tool, 'info', {})]
-        return dict(changes=changes, token=fingerprint(context))
+        return dict(changes=changes, token=fingerprint(context), url=url)
+
+    def reset_preview(self):
+        plan = self.plan('reset', '', allow_unchanged=True)
+        warnings = list(dict.fromkeys(self.tool.issues)) if self.tool.name == 'apt' else []
+        if not plan:
+            return dict(changes=[], warnings=warnings[:12], message='当前作用域没有需要重置的索引设置')
+        return dict(plan, warnings=warnings[:12])
 
     def save(self, active, event=''):
         history = self.history
@@ -623,16 +742,17 @@ class Transaction:
         return data
 
     def commit(self, mode, url, token):
-        require(self.plan(mode, url)['token'] == token, '配置或操作已变化，请重新预览')
-        if mode == 'set':
-            url = address(url)
+        plan = self.plan(mode, url)
+        require(plan['token'] == token, '配置或操作已变化，请重新预览')
+        url = plan['url']
+        if mode in ('set', 'reset'):
             test = probe(self.tool, url)
             require('error' not in test, '目标源直连预检未通过，未写入配置。' + test.get('error', ''))
         if mode == 'restore':
             self.proposed = {Path(k): self.original(v['before']) for k, v in self.active['files'].items()}
         pending = json.loads(json.dumps(self.active)) or dict(owner=self.owner, files={}, urls=[])
         pending['pending'] = True
-        if self.tool.name == 'apt' and mode == 'set' and url[8:] not in pending['urls']:
+        if self.tool.name == 'apt' and mode in ('set', 'reset') and url[8:] not in pending['urls']:
             pending['urls'].append(url[8:])
         for path, data in self.proposed.items():
             old = self.tool.files[path]
@@ -653,7 +773,8 @@ class Transaction:
             completed.pop('pending')
             for rec in completed['files'].values():
                 rec['after'] = rec.pop('pending', rec['after'])
-            event = {'set': '应用并验证 ' + url, 'clean': '清理源配置', 'restore': '恢复原配置'}[mode]
+            event = {'set': '应用并验证 ' + url, 'reset': '恢复默认配置并验证 ' + url,
+                     'clean': '清理源配置', 'restore': '恢复原配置'}[mode]
             self.save({} if mode == 'restore' else completed, event)
         except Exception as error:
             try:
@@ -694,20 +815,8 @@ def web_probe(url, proxy):
     """Check the endpoint without sending cookies, registry credentials or package data."""
     try:
         address(url)
-        if shutil.which('curl'):
-            headers, status, first, _ = curl_sample(url, proxy, index=False)
-            ms = round(first * 1000)
-        else:
-            require(not proxy, '代理测速需要远端 curl')
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), SafeRedirect())
-            start = time.monotonic()
-            try:
-                with opener.open(url, timeout=8) as response:
-                    status, headers = response.status, bytes(response.headers)
-            except urllib.error.HTTPError as error:
-                status, headers = error.code, bytes(error.headers)
-                error.close()
-            ms = round((time.monotonic() - start) * 1000)
+        headers, status, first, _ = fetch(url, proxy, index=False)
+        ms = round(first * 1000)
         # An unauthenticated Docker registry normally responds with a Bearer challenge.
         if url == DOCKER and status == 401 and re.search(br'(?im)^www-authenticate:\s*bearer\s', headers):
             return dict(ms=ms, note='已到达注册表，拉取镜像需认证')
@@ -717,8 +826,32 @@ def web_probe(url, proxy):
         return dict(error=str(error), retryable=True)
     except Problem as error:
         return dict(error=str(error))
-    except (ValueError, OSError) as error:
-        return dict(error=network_error(error))
+    except ValueError:
+        return dict(error='测试地址或测速结果无效')
+
+
+def proxy_checks(jobs, proxy):
+    # Queue all first attempts before retrying transient errors once on the same route.
+    # Leave enough time for the last curl and diagnostics within the SSH watchdog.
+    deadline = time.monotonic() + 110
+    results = [None] * len(jobs)
+
+    def attempt(fn, args):
+        if time.monotonic() < deadline:
+            return fn(*args, proxy)
+
+    with ThreadPoolExecutor(max_workers=PROXY_WORKERS) as pool:
+        pending = {pool.submit(attempt, *job): i for i, job in enumerate(jobs)}
+        retries = {}
+        for future in as_completed(pending):
+            i = pending[future]
+            results[i] = future.result() or dict(error='本轮未测完，请复测', skipped=True)
+            if results[i].get('retryable') and time.monotonic() < deadline:
+                retries[pool.submit(attempt, *jobs[i])] = i
+        for future, i in retries.items():
+            if future.result() is not None:
+                results[i] = dict(future.result(), firstError=results[i]['error'])
+    return results
 
 
 def fastest(rows):
@@ -734,23 +867,12 @@ def check_network(tools, proxy, targets, focus=''):
         if not any(u.rstrip('/') == url.rstrip('/') for _, u in sites):
             sites.append((target['name'], url))
     rows = []
-    # Separate queues keep blocked direct routes from starving the tunnel. Give every
-    # site a first attempt before retrying transient failures on the same proxy.
-    with ThreadPoolExecutor(max_workers=6) as direct, ThreadPoolExecutor(max_workers=PROXY_WORKERS) as tunnel:
-        pending = {}
-        # Leave room for a final curl, configuration checks and SSH within the 180s watchdog.
-        deadline = time.monotonic() + 110
-
-        def through_proxy(fn, args):
-            if time.monotonic() >= deadline:
-                return None
-            return fn(*args, proxy)
-
+    jobs = []
+    with ThreadPoolExecutor(max_workers=6) as direct:
         def submit(key, title, fn, *args, **fields):
             row = dict(key=key, name=title, direct=direct.submit(fn, *args, ''), proxy=None, **fields)
             rows.append(row)
-            if proxy:
-                pending[tunnel.submit(through_proxy, fn, args)] = (row, fn, args)
+            jobs.append((fn, args))
 
         for name, tool in tools.items():
             if not focus or focus == name:
@@ -763,16 +885,9 @@ def check_network(tools, proxy, targets, focus=''):
             if not focus or focus == key:
                 submit(key, title, web_probe, url, mirrors=[])
         require(not focus or len(rows) == 1, '测试目标已变化，请重新体检')
-        retries = []
-        for future in as_completed(pending):
-            row, fn, args = pending[future]
-            row['proxy'] = result = future.result() or dict(error='本轮未测完，请复测', skipped=True)
-            if result.get('retryable') and time.monotonic() < deadline:
-                retries.append((row, tunnel.submit(through_proxy, fn, args)))
-        for row, future in retries:
-            result = future.result()
-            if result is not None:
-                row['proxy'] = dict(result, firstError=row['proxy']['error'])
+        if proxy:
+            for row, result in zip(rows, proxy_checks(jobs, proxy)):
+                row['proxy'] = result
         for row in rows:
             row['direct'] = row['direct'].result()
             row['mirrors'] = [dict(f.result(), name=name) for name, f in row['mirrors']]
@@ -886,10 +1001,16 @@ def execute(request):
     if action == 'test':
         urls = request['urls']
         require(1 <= len(urls) <= 12, "每次可测试 1 至 12 个源")
+        if request['proxy']:
+            checks = proxy_checks([(probe, (tool, url)) for url in urls], request['proxy'])
+            return dict(results=[dict(result, url=url) for result, url in zip(checks, urls)])
         with ThreadPoolExecutor(max_workers=4) as pool:
-            return dict(results=list(pool.map(lambda u: probe(tool, u, request['proxy']), urls)))
+            return dict(results=list(pool.map(lambda u: probe(tool, u), urls)))
     if action == 'preview':
-        return Transaction(tool, owner).plan(request['mode'], request['url'])
+        tx = Transaction(tool, owner)
+        if request['mode'] == 'reset':
+            return tx.reset_preview()
+        return tx.plan(request['mode'], request['url'])
     require(action == 'apply', '未知操作')
     return apply(tool, owner, request)
 

@@ -21,12 +21,12 @@ function createNetworkViews({esc, request, task, render, modal, scan, labels, se
     const recommendation = {direct:'官方直连', best:row.best?.name, proxy:'使用代理'}[row.choice];
     const selected = row.choice === 'best' ? row.best : row.choice === 'direct' ? row.direct : null;
     const unavailable = row.proxy ? row.proxy.skipped ? '待复测' : '均未通过' : '直连失败';
-    const action = row.tool && selected && !selected.error
+    const action = row.stale ? '<span class="net-bad">已过期</span>' : row.tool && selected && !selected.error
       ? `<button class="mirror-link" data-net="choose" data-tool="${esc(row.tool)}">${esc(recommendation)} →</button>`
       : `<span class="${recommendation ? 'net-advice' : 'net-bad'}">${esc(recommendation || unavailable)}</span>`;
     const testing = s.retesting === row.key;
     const stamp = row.retestedAt ? `<small>复测 ${esc(row.retestedAt)}</small>` : '';
-    return `<div class="net-grid">
+    return `<div class="net-grid${row.stale ? ' net-expired' : ''}">
       <div><strong>${esc(row.name)}</strong>${stamp}</div>
       <div>${timing(row.direct)}</div><div>${timing(row.proxy)}</div>
       <div>${row.tool ? row.best ? `${timing(row.best)}<small>${esc(row.best.name)}</small>` : '<span class="net-bad">均不可用</span>' : '—'}</div>
@@ -54,8 +54,9 @@ function createNetworkViews({esc, request, task, render, modal, scan, labels, se
         </div></article>`;
     }
     const rows = result.rows;
-    const passed = rows.filter(r => r.choice).length;
-    const tested = rows.filter(r => r.proxy && !r.proxy.skipped);
+    const fresh = rows.filter(r => !r.stale);
+    const passed = fresh.filter(r => r.choice).length;
+    const tested = fresh.filter(r => r.proxy && !r.proxy.skipped);
     const viaProxy = tested.filter(r => !r.proxy.error).length;
     const warnings = tools.flatMap(tool => {
       const data = s.report[tool];
@@ -63,16 +64,15 @@ function createNetworkViews({esc, request, task, render, modal, scan, labels, se
       return notes.length ? [`<div class="net-conflict"><span><strong>${labels[tool]}</strong>　${notes.map(esc).join(' · ')}</span>
         <button class="mirror-link" data-net="inspect" data-tool="${tool}">查看来源 →</button></div>`] : [];
     });
-    const route = result.tunnel
+    const route = tested.length
       ? `SSH 隧道 <code>${esc(result.proxy)}</code> · 体检直接指定代理，无需执行 source 或 pg。`
-      : '体检时隧道未连接，代理列未测试。';
-    const changed = connected && tested.length < rows.length
-      ? '隧道已连接，可复测单个目标或重新体检。'
-      : !connected && result.tunnel ? '当前隧道已断开，代理列保留上次结果。' : '';
+      : connected ? '隧道已连接，可复测单个目标或重新体检。' : result.tunnel ? '当前隧道已断开，代理列仅供参考。' : '隧道未连接，代理列未测试。';
+    const expired = rows.length - fresh.length;
     return `<article class="mirror-section">
       ${heading}
-      <p class="mirror-note">${passed} / ${rows.length} 个目标有可用路径${tested.length ? ` · 代理可达 ${viaProxy} / ${tested.length}` : ''} · 点击推荐源可预览配置。</p>
-      <p class="mirror-note net-route">${route} ${changed ? `<span class="net-advice">${changed}</span>` : ''}</p>
+      ${expired ? `<div class="mirror-warning net-stale" role="status">${esc(s.expiredBecause)}，${expired} 项体检结果已过期。请复测对应目标或重新体检。</div>` : ''}
+      ${fresh.length ? `<p class="mirror-note">${passed} / ${fresh.length} 个有效目标有可用路径${tested.length ? ` · 代理可达 ${viaProxy} / ${tested.length}` : ''}</p>` : ''}
+      <p class="mirror-note net-route">${route}</p>
       <div class="net-grid net-head"><span>目标</span><span>官方直连</span><span>通过代理</span><span>最快镜像</span><span>建议</span><span>操作</span></div>
       ${rows.map((row, index) => resultLine(row, index, s)).join('')}
       <p class="mirror-note">按首字节延迟推荐路径。代理请求遇到临时错误会自动重试一次。Docker 注册表返回认证请求也算可达，未测试镜像拉取。</p>
@@ -89,7 +89,13 @@ function createNetworkViews({esc, request, task, render, modal, scan, labels, se
     s.retesting = row.key;
     return task(s, `正在复测 ${row.name}…`, async () => {
       try {
+        const generation = s.generation;
         const {health} = await request(s, 'health', {focus: row.key});
+        await refresh();
+        if (refreshError || generation !== s.generation ||
+            health.tunnel !== (hosts.find(item => item.host.id === s.id)?.status === 'connected')) {
+          throw Error('复测期间主机或隧道状态发生变化，请重新体检');
+        }
         const next = health.rows[0];
         if (report !== s.report || health.rows.length !== 1 || next.key !== row.key ||
             (result.proxy && health.proxy && result.proxy !== health.proxy)) {
@@ -97,7 +103,7 @@ function createNetworkViews({esc, request, task, render, modal, scan, labels, se
         }
         next.retestedAt = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
         result.rows[index] = next;
-        result.tunnel = result.rows.some(r => r.proxy);
+        result.tunnel = health.tunnel;
         result.proxy = result.tunnel ? health.proxy || result.proxy : '';
         if (next.tool && !s.tunnel) {
           const direct = s.results[next.tool] ||= {};
@@ -324,6 +330,7 @@ function createNetworkViews({esc, request, task, render, modal, scan, labels, se
       if (!tools.includes(tool)) return;
       if (net === 'choose') {
         const row = s.report.health.rows.find(r => r.tool === tool);
+        if (row.stale) throw Error('该目标已过期，请先复测');
         const target = row[row.choice];
         if (!s.report[tool].candidates.some(c => c.url === target.url)) return;
         s.choices[tool] = target.url;

@@ -29,6 +29,7 @@ test('health, template persistence, preview and independent multi-host applicati
     window.__TAURI__ = {core:{invoke: async (command,args) => {
       if (command === 'list_hosts') {
         fixtures[0].status = window.tunnel ? 'connected' : 'stopped';
+        fixtures[0].connected_at = window.tunnel ? window.startedAt || 1 : null;
         return structuredClone(fixtures);
       }
       if (command === 'save_host') {
@@ -41,6 +42,7 @@ test('health, template persistence, preview and independent multi-host applicati
       const info = {system:'Debian 13',arch:'amd64',suite:'trixie'};
       if (r.action === 'scan') return {info,apt:data('apt'),pip:data('pip')};
       if (r.action === 'health') {
+        if (window.hold) await new Promise(resolve => {window.release = resolve;});
         const best = {...data('apt').candidates[2],ms:28,kbps:123};
         if (r.focus && window.retestError) throw 'SSH 命令超时';
         const rows = [
@@ -83,10 +85,13 @@ test('health, template persistence, preview and independent multi-host applicati
   const retest = () => page.getByRole('button',{name:'复测 Google'}).click();
   await page.evaluate(async () => {window.tunnel=true; await refresh();});
   assert.match(await page.textContent('.net-route'),/隧道已连接，可复测/);
+  assert.equal(await page.locator('.net-expired').count(),5);
+  assert.equal(await page.locator('[data-net=choose]').count(),0);
   await retest();
   await page.waitForSelector('text=重试成功');
   assert.match(await page.textContent('.net-route'),/127.0.0.1:18080/);
   assert.match(await page.textContent('#mirror-body'),/代理可达 1 \/ 1/);
+  assert.equal(await page.locator('.net-expired').count(),4);
   assert.match(await page.locator('.net-grid').filter({hasText:'GitHub'}).textContent(),/未测试/);
   await net('run');
   await page.waitForSelector('text=已重试 1 次');
@@ -111,6 +116,32 @@ test('health, template persistence, preview and independent multi-host applicati
   await page.evaluate(async () => {window.tunnel=false; await refresh();});
   assert.match(await page.textContent('.net-route'),/当前隧道已断开/);
   await page.evaluate(async () => {window.tunnel=true; await refresh();});
+  assert.match(await page.textContent('.net-stale'), /结果已过期/);
+  assert.doesNotMatch(await page.textContent('#mirror-body'), /代理可达/);
+  assert.equal(await page.locator('[data-net=choose]').count(),0);
+  await net('run');
+  await page.waitForSelector('[data-net=choose]');
+  await page.evaluate(async () => {window.startedAt = 2; await refresh();});
+  assert.equal(await page.locator('.net-expired').count(),5);
+  await page.evaluate(() => {window.hold = true;});
+  await net('run');
+  await page.waitForFunction(() => !!window.release);
+  await page.evaluate(async () => {window.startedAt = 3; await refresh(); window.hold=false; window.release();});
+  await page.waitForSelector('[data-net=run]:enabled');
+  assert.equal(await page.locator('.net-expired').count(),5);
+  await net('run');
+  await page.waitForSelector('[data-net=choose]');
+  await page.locator('.host-summary').last().click();
+  await page.click('#open-health');
+  assert.equal(await page.locator('.net-grid').count(),0);
+  await page.locator('.host-summary').first().click();
+  await page.click('#open-health');
+  assert.match(await page.textContent('.net-stale'), /切换主机/);
+  await page.getByRole('button',{name:'复测 APT'}).click();
+  await page.waitForSelector('[data-net=choose]');
+  assert.equal(await page.locator('.net-expired').count(),4);
+  await net('run');
+  await page.waitForSelector('.net-stale',{state:'detached'});
   await page.setViewportSize({width:900,height:620});
   assert.ok(await page.evaluate(() => [...document.querySelectorAll('.net-grid, #workspace')].every(el => el.scrollWidth <= el.clientWidth)));
   if (process.env.NET_SCREEN) await page.locator('#mirror-body').screenshot({path:'target/health-narrow.png'});

@@ -35,14 +35,24 @@ test('mirror scans, custom library, preview, cancellation, rollback and host iso
       window.calls.push(structuredClone(args));
       if (r.action === 'scan') return {info:{system:'Debian 12',arch:'amd64',suite:'bookworm'},apt:report('apt'),pip:report('pip',r.venv)};
       if (r.action === 'test') return {results:r.urls.map((url,i) => i === 2 ? {url,error:'HTTP 404'} : {url,ms:30+i,kbps:560})};
+      if (r.action === 'preview' && r.mode === 'reset') {
+        if (window.blocked && r.tool === 'apt') throw '配置归属冲突';
+        if (window.blocked) return {message:'无需更改', changes:[]};
+        return r.tool === 'apt'
+          ? {changes:['/etc/apt/sources.list · 切回官方地址'], warnings:['已保留其他仓库 example.org'], url:'https://deb.debian.org/debian', token:'a'.repeat(64)}
+          : {changes:[r.venv + '/pip.conf · 移除 global.index-url'], url:'https://pypi.org/simple', token:'b'.repeat(64)};
+      }
       if (r.action === 'preview') return {changes:['sources.list · 修改 ' + r.url],token:'a'.repeat(64)};
       if (r.action === 'apply') {
         if (!r.token) throw Error('missing preview');
-        if (window.fail) throw '已回滚本次文件修改';
+        if (window.fail || (window.failPip && r.tool === 'pip')) throw '已回滚本次文件修改';
         managed = r.mode !== 'restore';
         return {managed, message:'验证成功'};
       }
-      if (r.action === 'manual') return {command:'sudo command'};
+      if (r.action === 'manual') {
+        if (window.holdCopy) await new Promise(resolve => { window.finishCopy = resolve; });
+        return {command:'sudo command'};
+      }
       throw Error('unexpected action');
     }}};
   });
@@ -53,6 +63,20 @@ test('mirror scans, custom library, preview, cancellation, rollback and host iso
   await page.locator('[data-action="edit"]').first().click();
   await tab.click();
   assert.equal(await page.evaluate(() => window.calls.length), 0);
+  await page.evaluate(() => { window.holdCopy = true; });
+  await act('reset');
+  await page.click('#mirror-manual');
+  await page.waitForFunction(() => !!window.finishCopy);
+  assert.ok(await page.isDisabled('#mirror-confirm'));
+  await page.click('#mirror-dialog [value="cancel"]');
+  await act('reset');
+  await page.waitForSelector('#mirror-dialog[open]');
+  await page.evaluate(() => { window.holdCopy = false; window.finishCopy(); });
+  assert.ok(await page.isVisible('#mirror-dialog[open]'));
+  assert.ok(await page.isEnabled('#mirror-manual'));
+  assert.equal(await page.evaluate(() => window.copied), undefined);
+  await page.click('#mirror-dialog [value="cancel"]');
+  assert.ok(await page.evaluate(() => window.calls.every(c => ['preview', 'manual'].includes(c.request.action))));
   await page.click('#mirror-scan');
   await page.waitForSelector('.mirror-candidate');
   assert.equal(await page.locator('.mirror-candidate').count(), 4);
@@ -102,6 +126,48 @@ test('mirror scans, custom library, preview, cancellation, rollback and host iso
   await page.getByText('/srv/proj/.venv/pip.conf').waitFor();
   await act('temporary');
   assert.match(await page.evaluate(() => window.copied), /\/srv\/proj\/\.venv\/bin\/python/);
+  await page.click('[data-tool=apt]');
+  await act('reset');
+  await page.waitForSelector('#mirror-dialog[open]');
+  assert.match(await page.textContent('#mirror-dialog-note'), /恢复默认/);
+  assert.match(await page.textContent('#mirror-dialog-note'), /第三方仓库/);
+  assert.equal(await page.locator('[data-reset]:checked').count(),2);
+  assert.match(await page.textContent('#mirror-dialog-fields'), /已保留其他仓库/);
+  assert.match(await page.textContent('#mirror-dialog-fields'), /\/srv\/proj\/\.venv\/pip.conf/);
+  assert.ok(await page.evaluate(() => {
+    const modal = document.querySelector('#mirror-dialog');
+    return modal.scrollWidth <= modal.clientWidth && document.querySelector('#mirror-confirm').getBoundingClientRect().bottom <= innerHeight;
+  }));
+  if (process.env.RESET_SCREEN) await page.screenshot({path:process.env.RESET_SCREEN});
+  await page.click('#mirror-dialog [value="cancel"]');
+  const resets = () => page.evaluate(() => window.calls.filter(c => c.request.mode === 'reset' && c.request.action === 'apply').map(c => c.request));
+  assert.deepEqual(await resets(), []);
+  await act('reset');
+  await page.uncheck('[data-reset=apt]');
+  assert.ok(await page.isHidden('#mirror-manual'));
+  await page.uncheck('[data-reset=pip]');
+  assert.ok(await page.isDisabled('#mirror-confirm'));
+  await page.check('[data-reset=pip]');
+  await page.click('#mirror-confirm');
+  await page.waitForSelector('#mirror-status:has-text("pip · 验证成功")');
+  assert.deepEqual((await resets()).map(r => [r.tool,r.venv,r.token]), [['pip','/srv/proj/.venv','b'.repeat(64)]]);
+  await page.evaluate(() => {window.failPip=true;});
+  await act('reset');
+  await page.click('#mirror-confirm');
+  await page.waitForSelector('#mirror-status.error');
+  assert.match(await page.textContent('#mirror-status'), /APT · 验证成功.*pip · 已回滚/);
+  assert.deepEqual((await resets()).slice(1).map(r => [r.tool,r.venv,r.token,r.url]), [
+    ['apt','','a'.repeat(64),''], ['pip','/srv/proj/.venv','b'.repeat(64),''],
+  ]);
+  await page.evaluate(() => {window.blocked=true;});
+  await act('reset');
+  await page.waitForSelector('#mirror-dialog[open]');
+  assert.ok(await page.isHidden('#mirror-confirm'));
+  assert.ok(await page.isHidden('#mirror-manual'));
+  assert.match(await page.textContent('#mirror-dialog-fields'), /归属冲突/);
+  assert.match(await page.textContent('#mirror-dialog-fields'), /无需更改/);
+  await page.click('#mirror-dialog [value="cancel"]');
+  assert.equal((await resets()).length,3);
   await page.evaluate(() => { window.fail = true; });
   await act('clean');
   await page.click('#mirror-confirm');

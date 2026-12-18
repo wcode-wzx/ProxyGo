@@ -1650,15 +1650,16 @@ fn probe_proxy(host: HostConfig, target: ProxyTestTarget) -> Result<ProxyTestRes
     })?;
     let url = proxy_url(&host);
     let command = format!(
-        "curl -q -gfsS --proxy {proxy} --noproxy '' -o /dev/null -w '%{{time_total}}\\n' --connect-timeout 15 --max-time 20 -- {target}",
-        proxy = shell_quote(&url),
-        target = shell_quote(&target.url)
+        "set -- {} {}\n{}",
+        shell_quote(&url),
+        shell_quote(&target.url),
+        include_str!("proxy_check.sh")
     );
     let output = run_ssh_with_timeout(
         &host,
         &["sh", "-s"],
         Some(&command),
-        Duration::from_secs(30),
+        Duration::from_secs(55),
     )?;
     let seconds = output
         .trim()

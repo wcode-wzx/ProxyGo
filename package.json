@@ -1,0 +1,11 @@
+{
+  "name": "proxygo-ui-tests",
+  "private": true,
+  "description": "Offline browser tests for ProxyGo",
+  "scripts": {
+    "test:ui": "node --test tests/dashboard.cjs tests/mirrors.cjs tests/network.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}
