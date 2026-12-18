@@ -1,5 +1,5 @@
 // Shared UI for read-only route checks and explicitly confirmed per-host changes.
-function createNetworkViews({esc, request, task, render, modal, scan, labels, sessions, visible}) {
+function createNetworkViews({esc, request, task, render, modal, scan, labels, sessions, visible, rememberProxy}) {
   const tools = Object.keys(labels);
   const providers = {auto:'自动优选', tuna:'清华大学', ustc:'中国科学技术大学', aliyun:'阿里云', official:'官方源', skip:'保持原状'};
   const storageKey = 'proxygo.environmentTemplates.v1';
@@ -21,17 +21,18 @@ function createNetworkViews({esc, request, task, render, modal, scan, labels, se
     const recommendation = {direct:'官方直连', best:row.best?.name, proxy:'使用代理'}[row.choice];
     const selected = row.choice === 'best' ? row.best : row.choice === 'direct' ? row.direct : null;
     const unavailable = row.proxy ? row.proxy.skipped ? '待复测' : '均未通过' : '直连失败';
-    const action = row.stale ? '<span class="net-bad">已过期</span>' : row.tool && selected && !selected.error
+    const action = row.stale ? '<span class="net-bad">已过期</span>' : row.partial ? '<span class="net-muted">仅测代理</span>' : row.tool && selected && !selected.error
       ? `<button class="mirror-link" data-net="choose" data-tool="${esc(row.tool)}">${esc(recommendation)} →</button>`
       : `<span class="${recommendation ? 'net-advice' : 'net-bad'}">${esc(recommendation || unavailable)}</span>`;
     const testing = s.retesting === row.key;
-    const stamp = row.retestedAt ? `<small>复测 ${esc(row.retestedAt)}</small>` : '';
+    const stamp = row.retestedAt ? `<small>${row.partial ? '代理更新' : '复测'} ${esc(row.retestedAt)}</small>` : '';
     return `<div class="net-grid${row.stale ? ' net-expired' : ''}">
       <div><strong>${esc(row.name)}</strong>${stamp}</div>
-      <div>${timing(row.direct)}</div><div>${timing(row.proxy)}</div>
-      <div>${row.tool ? row.best ? `${timing(row.best)}<small>${esc(row.best.name)}</small>` : '<span class="net-bad">均不可用</span>' : '—'}</div>
-      <div>${action}</div>
-      <button type="button" class="mirror-link net-retest" data-net="retest" data-row="${index}"
+      <div><span class="net-label">官方直连</span>${timing(row.direct)}</div>
+      <div><span class="net-label">通过代理</span>${timing(row.proxy)}</div>
+      <div><span class="net-label">最快镜像</span>${row.tool ? row.best ? `${timing(row.best)}<small>${esc(row.best.name)}</small>` : '<span class="net-bad">均不可用</span>' : '—'}</div>
+      <div><span class="net-label">建议</span>${action}</div>
+      <button type="button" class="mirror-link net-retest" data-net="retest" ${s.quick ? 'disabled' : ''} data-row="${index}"
         aria-label="复测 ${esc(row.name)}" title="仅复测 ${esc(row.name)} 的可用路径">${testing ? '复测中' : '复测'}</button>
     </div>`;
   }
@@ -41,12 +42,15 @@ function createNetworkViews({esc, request, task, render, modal, scan, labels, se
     const connected = hosts.find(item => item.host.id === s.id)?.status === 'connected';
     const heading = `<div class="mirror-row">
       <h3>从服务器测试访问路径</h3>
-      <button class="primary-button small" data-net="run">${result ? '重新体检' : '开始体检'}</button>
+      <button class="primary-button small" data-net="run" ${s.quick ? 'disabled' : ''}>${s.quick ? '代理测速中…' : result ? '重新体检' : '开始体检'}</button>
     </div>`;
     if (!result) {
+      const samples = [...s.samples.values()].filter(r => !r.stale);
       return `<article class="mirror-section net-intro">${heading}
         <p class="mirror-note">比较官方直连、ProxyGo 隧道和国内镜像。仅发送测试请求，不会更改软件源。</p>
         <p class="mirror-note">${connected ? '将通过已连接的 SSH 隧道测试代理，无需执行 source 或 pg。' : '隧道未连接，将跳过代理测试。可先在左侧开启 SSH 隧道。'}</p>
+        ${samples.length ? `<div class="net-samples"><h3>本次连接的代理测速</h3>
+          ${samples.map(r => `<div class="mirror-line"><span>${esc(r.name)}</span><span>${timing(r)}</span></div>`).join('')}</div>` : ''}
         <div class="net-checks">
           <div><b>01</b><strong>常用服务</strong><p>GitHub、Docker Hub、Hugging Face 和主机已保存的常规 HTTPS 测试地址。</p></div>
           <div><b>02</b><strong>软件仓库</strong><p>核验 APT 与 PyPI 索引，比较清华、中科大、阿里云与官方源。</p></div>
@@ -55,7 +59,8 @@ function createNetworkViews({esc, request, task, render, modal, scan, labels, se
     }
     const rows = result.rows;
     const fresh = rows.filter(r => !r.stale);
-    const passed = fresh.filter(r => r.choice).length;
+    const compared = fresh.filter(r => !r.partial);
+    const passed = compared.filter(r => r.choice).length;
     const tested = fresh.filter(r => r.proxy && !r.proxy.skipped);
     const viaProxy = tested.filter(r => !r.proxy.error).length;
     const warnings = tools.flatMap(tool => {
@@ -68,10 +73,14 @@ function createNetworkViews({esc, request, task, render, modal, scan, labels, se
       ? `SSH 隧道 <code>${esc(result.proxy)}</code> · 体检直接指定代理，无需执行 source 或 pg。`
       : connected ? '隧道已连接，可复测单个目标或重新体检。' : result.tunnel ? '当前隧道已断开，代理列仅供参考。' : '隧道未连接，代理列未测试。';
     const expired = rows.length - fresh.length;
+    const summary = [
+      compared.length && `${passed} / ${compared.length} 个有效目标有可用路径`,
+      tested.length && `代理可达 ${viaProxy} / ${tested.length}`,
+    ].filter(Boolean).join(' · ');
     return `<article class="mirror-section">
       ${heading}
       ${expired ? `<div class="mirror-warning net-stale" role="status">${esc(s.expiredBecause)}，${expired} 项体检结果已过期。请复测对应目标或重新体检。</div>` : ''}
-      ${fresh.length ? `<p class="mirror-note">${passed} / ${fresh.length} 个有效目标有可用路径${tested.length ? ` · 代理可达 ${viaProxy} / ${tested.length}` : ''}</p>` : ''}
+      ${summary ? `<p class="mirror-note">${summary}</p>` : ''}
       <p class="mirror-note net-route">${route}</p>
       <div class="net-grid net-head"><span>目标</span><span>官方直连</span><span>通过代理</span><span>最快镜像</span><span>建议</span><span>操作</span></div>
       ${rows.map((row, index) => resultLine(row, index, s)).join('')}
@@ -103,6 +112,7 @@ function createNetworkViews({esc, request, task, render, modal, scan, labels, se
         }
         next.retestedAt = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
         result.rows[index] = next;
+        rememberProxy(s, next);
         result.tunnel = health.tunnel;
         result.proxy = result.tunnel ? health.proxy || result.proxy : '';
         if (next.tool && !s.tunnel) {

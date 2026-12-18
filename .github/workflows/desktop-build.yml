@@ -8,6 +8,8 @@ on:
       - '.github/workflows/desktop-build.yml'
       - '.github/workflows/quality.yml'
       - 'tests/**'
+      - 'scripts/check_versions.py'
+      - 'README.md'
       - 'package*.json'
       - '.gitattributes'
       - 'Cargo.toml'

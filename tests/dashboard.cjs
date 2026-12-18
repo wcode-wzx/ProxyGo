@@ -203,5 +203,11 @@ test('SSH confirmation, recovery, and connection dashboard', async (t) => {
   assert.ok(await page.isHidden('#shell-usage'));
   assert.ok(await page.isEnabled('#remove-shell'));
   assert.ok(await page.isEnabled('[data-action="shell"]'));
+  assert.ok(await page.isHidden('#apply-shell'));
+  assert.match(await text('#remove-shell'), /核对并移除/);
+  await page.click('#remove-shell');
+  assert.match(await text('#confirm-detail'), /仅移除本机标记完整的配置块/);
+  await page.click('#confirm-dialog [value="cancel"]');
+  assert.equal(await page.evaluate(() => window.fixture.host.applied_changes[0].pending), true);
   assert.deepEqual(errors, []);
 });

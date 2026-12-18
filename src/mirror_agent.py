@@ -663,12 +663,35 @@ class Transaction:
         self.history = self.state.get('history', [])
         self.hashes = {str(k): digest(v) for k, v in tool.files.items()}
         self.block = ''
+        self.recovery = None
         if self.active:
+            records = self.active['files']
             if self.active['owner'] != owner:
                 self.block = '配置归属冲突，其他设备或主机条目已管理该配置，请在原设备恢复'
-            for path, record in self.active['files'].items():
-                if self.hashes.get(path) not in (record['after'], record.get('pending', record['after'])):
-                    self.block = '托管文件被外部修改或删除，已停止覆盖，请先核对 ' + path
+                self.recovery = dict(kind='owner')
+            else:
+                for path, record in records.items():
+                    if self.hashes.get(path) not in (record['after'], record.get('pending', record['after'])):
+                        self.block = '托管文件被外部修改或删除，已停止覆盖，请先核对 ' + path
+                        self.recovery = dict(kind='modified', path=path, expected=record['after'])
+                        break
+                    key = record['before']
+                    if key == 'missing':
+                        continue
+                    try:
+                        self.original(key)
+                    except (Problem, OSError) as error:
+                        # APT journals are readable by SSH users, the backups are root-only.
+                        # The privileged apply repeats this check before writing any file.
+                        if isinstance(error, PermissionError) and tool.name == 'apt' and os.geteuid() != 0:
+                            continue
+                        self.block = '原文件备份丢失或校验失败，已停止写入，请核对 ' + path
+                        self.recovery = dict(kind='backup', path=path, directory=str(self.directory))
+                        if re.fullmatch('[0-9a-f]{64}', key):
+                            self.recovery.update(expected=key, backup=str(self.directory / key))
+                        break
+                if not self.block and self.active.get('pending'):
+                    self.recovery = dict(kind='pending')
             if tool.name == 'apt':
                 tool.known.update(self.active.get('urls', []))
 
@@ -679,7 +702,8 @@ class Transaction:
                     available=getattr(self.tool, 'available', True), current=self.tool.current, issues=list(dict.fromkeys(self.tool.issues))[:12],
                     layers=self.tool.layers[:40], candidates=self.tool.candidates,
                     managed=bool(self.active and self.active['owner'] == self.owner),
-                    pending=bool(self.active.get('pending')), blocked=self.block, history=self.history,
+                    pending=bool(self.active.get('pending')), blocked=self.block, recovery=self.recovery,
+                    history=self.history,
                     duplicates=self.tool.duplicates, scope=str(getattr(self.tool, 'target', '/etc/apt')),
                     repo=getattr(self.tool, 'repo', 'pypi'))
 
@@ -864,7 +888,9 @@ def check_network(tools, proxy, targets, focus=''):
              ('Hugging Face', 'https://huggingface.co/')]
     for target in targets:
         url = target['url']
-        if not any(u.rstrip('/') == url.rstrip('/') for _, u in sites):
+        if not urllib.parse.urlsplit(url).path:
+            url += '/'
+        if not any(u == url for _, u in sites):
             sites.append((target['name'], url))
     rows = []
     jobs = []
@@ -883,7 +909,7 @@ def check_network(tools, proxy, targets, focus=''):
             # A retest can only select a built-in or saved target, never supply a new URL.
             key = fingerprint(['site', url])
             if not focus or focus == key:
-                submit(key, title, web_probe, url, mirrors=[])
+                submit(key, title, web_probe, url, url=url, mirrors=[])
         require(not focus or len(rows) == 1, '测试目标已变化，请重新体检')
         if proxy:
             for row, result in zip(rows, proxy_checks(jobs, proxy)):
@@ -969,6 +995,9 @@ def pip_origins(venv, keys):
 
 def execute(request):
     action = request['action']
+    if action == 'quick':
+        require(request['proxy'], '请先开启 SSH 隧道')
+        return proxy_checks([(web_probe, (request['url'],))], request['proxy'])[0]
     info = platform_info()
     owner = fingerprint([request['device'], request['host']])
     def make(name):

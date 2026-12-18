@@ -57,7 +57,7 @@
                     <span></span><button class="port-link" type="button" hidden></button>
                   </div>
                 </div>
-                 <div class="form-card proxy-target-card"><div class="card-heading"><div class="card-icon green">◉</div><div><h2>代理测试目标</h2><p>操作页会通过远程代理测试这些地址并显示延迟</p></div></div><div id="proxy-test-editors"></div><button id="add-proxy-test" type="button" class="text-button small">＋ 添加测试目标</button></div>
+                 <div class="form-card proxy-target-card"><div class="card-heading"><div class="card-icon green">◉</div><div><h2>代理测试目标</h2><p>操作页可单独测试。常规 HTTPS 地址与网络体检共享结果。</p></div></div><div id="proxy-test-editors"></div><button id="add-proxy-test" type="button" class="text-button small">＋ 添加测试目标</button></div>
                 <div class="form-card compact-card"><div class="card-heading"><div class="card-icon green">↻</div><div><h2>连接策略</h2><p>设置应用启动和网络中断时的行为</p></div></div>
                   <label class="switch-row"><span><b>启动时自动连接</b><small>每次启动 ProxyGo 时开启这台主机的隧道，不修改远程 Shell</small></span><input id="auto-connect" class="switch" type="checkbox" /><i></i></label>
                   <label class="switch-row"><span><b>自动重连</b><small>断线后按 1 / 2 / 4 / 8 秒逐步重试，最长间隔 60 秒</small></span><input id="auto-reconnect" class="switch" type="checkbox" checked /><i></i></label></div>
@@ -77,7 +77,7 @@
 
               <div id="tab-docker" class="tab-panel" data-panel="docker" hidden><div class="form-card"><div class="card-heading"><div class="card-icon orange">▣</div><div><h2>Docker 镜像加速</h2><p>为 Docker daemon 配置国内或企业 registry mirror</p></div></div><label>镜像地址 <span class="optional">每行一个，仅支持 http(s)</span><textarea id="docker-mirrors" rows="5" placeholder="https://你的镜像服务地址"></textarea></label><p class="field-help">ProxyGo 不内置可能失效的公共镜像；可填写你信任的云厂商、企业 Harbor 或自建镜像地址。</p></div><div class="docker-card"><div class="docker-heading"><div><h3>Docker 配置预览</h3><p>运行时代理、build 代理和 daemon 镜像加速分开生成</p></div><button id="generate-docker" type="button" class="secondary-button small">生成全部配置</button></div><div class="docker-config-grid"><div><div class="config-label">Compose · runtime + build</div><textarea id="docker-config" readonly placeholder="生成后显示 Compose 配置"></textarea><button id="copy-docker" type="button" class="text-copy">复制 Compose</button></div><div><div class="config-label">Docker daemon · registry mirrors</div><textarea id="docker-daemon-config" readonly placeholder="生成后显示 daemon.json 片段"></textarea><button id="copy-daemon" type="button" class="text-copy">复制 daemon.json</button></div></div><div class="docker-build-preview"><div class="config-label">BuildKit / build 代理</div><code id="docker-build-config">构建参数包含 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 和 NO_PROXY。</code><button id="copy-build" type="button" class="text-copy">复制提示</button></div></div></div>
 
-              <div class="form-footer"><span class="required-hint"><i></i> 修改配置后需要保存</span><div class="button-row"><button id="test-ssh" type="button" class="secondary-button">测试 SSH</button><button id="test-proxy" type="button" class="secondary-button">测试代理</button><button id="save-host" type="submit" class="primary-button">保存主机 <span>→</span></button></div></div>
+              <div class="form-footer"><span class="required-hint"><i></i> 修改配置后需要保存</span><div class="button-row"><button id="test-ssh" type="button" class="secondary-button">测试 SSH</button><button id="save-host" type="submit" class="primary-button">保存主机 <span>→</span></button></div></div>
             </form>
 
             <section id="tab-mirrors" class="tab-panel" data-panel="mirrors" hidden>
@@ -94,6 +94,11 @@
                 <button data-view="templates" aria-pressed="false">环境模板</button>
               </div>
               <div id="mirror-status" role="status" hidden></div>
+              <div id="mirror-reconnect" class="mirror-warning mirror-recovery" hidden>
+                <strong id="mirror-reconnect-note"></strong>
+                <p>重新连接只读取配置和恢复记录，不会重复写入。</p>
+                <button type="button" class="secondary-button small" id="mirror-reconnect-button">检查 SSH 并重新扫描</button>
+              </div>
               <div id="mirror-body"></div>
             </section>
 
@@ -113,7 +118,13 @@
                 <div>开启 <code>proxygo</code> / <code>pg</code>　关闭 <code>unproxygo</code> / <code>upg</code></div>
                 <button type="button" id="copy-activate" class="text-copy" title="source ~/.bashrc &amp;&amp; pg" hidden>复制激活命令</button>
               </div>
-            </div></div><div class="proxy-results-card"><div class="operations-heading"><div><div class="eyebrow">PROXY CHECK</div><h2>代理延迟测试</h2></div><div class="mirror-actions"><button id="open-health" type="button" class="secondary-button small">网络体检</button><button id="test-all-proxy" type="button" class="secondary-button small">测试全部</button></div></div><div id="proxy-test-results" class="proxy-test-results"></div></div></section>
+            </div></div><div class="proxy-results-card"><div class="operations-heading"><div><div class="eyebrow">PROXY CHECK</div><h2>代理延迟</h2></div>
+              <div class="mirror-actions">
+                <button id="open-health" type="button" class="mirror-link">网络体检 →</button>
+                <button id="test-all-proxy" type="button" class="secondary-button small">测试全部</button>
+              </div></div>
+              <p class="field-help" id="proxy-test-hint"></p>
+              <div id="proxy-test-results" class="proxy-test-results"></div></div></section>
            </section>
            <section id="connections-panel" class="connections-panel" data-panel="connections" hidden>
              <div class="connections-heading"><div><div class="eyebrow">SSH TUNNELS</div><h1>连接</h1><p>查看 SSH 隧道和远程代理监听状态</p></div><button id="stop-all-connections" type="button" class="secondary-button small">停止全部</button></div>

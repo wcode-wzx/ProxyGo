@@ -11,6 +11,34 @@ const AGENT: &str = include_str!("mirror_agent.py");
 const RUN: &str = "python3 -I -S -";
 const ADMIN: &str = "if [ \"$(id -u)\" = 0 ]; then exec python3 -I -S -; else exec sudo -n -- /usr/bin/python3 -I -S -; fi";
 
+fn health_site(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() <= 512
+        && !url.contains("..")
+        && url
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":/.-_~+".contains(&b))
+}
+
+/// Share the health probe without sending a direct request or reading package settings.
+/// Retain the curl-only path for older servers and custom HTTP or private URLs.
+pub(crate) fn proxy_script(proxy: &str, url: &str) -> String {
+    let fallback = format!(
+        "set -- {} {}\n{}",
+        crate::shell_quote(proxy),
+        crate::shell_quote(url),
+        include_str!("proxy_check.sh")
+    );
+    if !health_site(url) {
+        return fallback;
+    }
+    let argument = json!(json!({"action":"quick", "proxy":proxy, "url":url}).to_string());
+    format!(
+        "if python3 -I -S -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then\n\
+         exec {RUN} <<'PROXYGO_QUICK'\n{AGENT}\nmain(json.loads({argument}))\nPROXYGO_QUICK\nfi\n{fallback}"
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Action {
@@ -154,11 +182,7 @@ fn operation(
         request.targets = host
             .proxy_tests
             .iter()
-            .filter(|target| {
-                target.url.starts_with("https://")
-                    && !target.url.contains(['@', '?', '#'])
-                    && target.url.len() <= 512
-            })
+            .filter(|target| health_site(&target.url))
             .take(8)
             .cloned()
             .collect();
@@ -266,6 +290,71 @@ mod tests {
             "token": "a".repeat(64)
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn quick_tests_share_the_health_agent_only_for_public_https_targets() {
+        let proxy = "http://127.0.0.1:18080";
+        let script = proxy_script(proxy, "https://www.google.com/generate_204");
+        assert!(script.contains(AGENT));
+        assert!(script.contains(r#"\"action\":\"quick\""#));
+        for url in [
+            "http://example.org/",
+            "https://example.org/?token=private",
+            "https://user:secret@example.org",
+        ] {
+            let script = proxy_script(proxy, url);
+            assert!(!script.contains(AGENT));
+            assert!(script.ends_with(include_str!("proxy_check.sh")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_quick_check_runs_with_and_without_python() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(now_id("proxy-check"));
+        std::fs::create_dir_all(&root).unwrap();
+        let curl = root.join("curl");
+        std::fs::write(
+            &curl,
+            r#"#!/bin/sh
+case "$*" in
+    *'--proxy http://127.0.0.1:18080 --noproxy  '*) ;;
+    *) exit 60 ;;
+esac
+case "$*" in
+    *time_total*) printf '\n204 0.25 0.3 200 0.01 0.02' ;;
+    *) printf '204 0.25 200 0.01 0.02' ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let script = proxy_script("http://127.0.0.1:18080", "https://example.org/");
+        for python in [false, true] {
+            let mut paths = vec![root.clone()];
+            if python {
+                paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+            }
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .arg("-s")
+                .env("PATH", std::env::join_paths(paths).unwrap());
+            let result =
+                crate::run_piped_command(&mut command, Some(&script), Duration::from_secs(10))
+                    .unwrap();
+            let value: Value = serde_json::from_str(&result).unwrap();
+            assert_eq!(
+                value,
+                if python {
+                    json!({"ms":250})
+                } else {
+                    json!(0.25)
+                }
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

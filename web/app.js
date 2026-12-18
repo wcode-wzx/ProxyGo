@@ -2,8 +2,6 @@ const invoke = window.__TAURI__.core.invoke;
 let hosts = [];
 let selectedId = null;
 let formDirty = false;
-const proxyResults = new Map();
-const proxyInFlight = new Set();
 const startingTunnels = new Set();
 const shellInFlight = new Set();
 const portChecks = new Map();
@@ -100,9 +98,12 @@ async function openImport() {
 }
 function closeImport() { scanVersion++; $('scan-import').disabled = false; $('import-modal').hidden = true; }
 function defaultProxyTests() { return [{ id: 'google', name: 'Google', icon: 'G', url: 'https://www.google.com/generate_204' }, { id: 'github', name: 'GitHub', icon: '⌘', url: 'https://github.com/' }]; }
-function proxyEnvironment(host) {
+function remoteProxyUrl(host) {
   const scheme = host.local_proxy.kind === 'socks5' ? 'socks5h' : host.local_proxy.kind === 'https' ? 'https' : 'http';
-  const endpoint = `${scheme}://127.0.0.1:${host.remote_port}`;
+  return `${scheme}://127.0.0.1:${host.remote_port}`;
+}
+function proxyEnvironment(host) {
+  const endpoint = remoteProxyUrl(host);
   return `export https_proxy=${endpoint} http_proxy=${endpoint} all_proxy=${endpoint}`;
 }
 async function copyText(text, success) {
@@ -137,11 +138,31 @@ function renderProxyTestEditors(tests) {
     container.appendChild(row);
   }
 }
-function renderProxyTestResults(tests) {
+let lastProxyMarkup;
+function renderProxyTestResults() {
+  const item = hosts.find(entry => entry.host.id === selectedId);
+  if (!item) return;
+  const tests = item.host.proxy_tests || [];
+  const enabled = !formDirty && item.status === 'connected' && !mirrors.testing();
+  $('test-all-proxy').hidden = tests.length < 2;
+  $('test-all-proxy').disabled = !enabled;
+  $('proxy-test-hint').textContent = item.status === 'connected'
+    ? '仅通过隧道测试。网络体检会同时比较直连和代理。'
+    : '请先开启 SSH 隧道。网络体检仍可检查直连。';
   const container = $('proxy-test-results');
-  const busy = tests.some(test => proxyInFlight.has(`${selectedId}:${test.id}`));
-  $('test-all-proxy').disabled = !tests.length || busy;
-  container.innerHTML = tests.length ? tests.map((test) => { const key = `${selectedId}:${test.id}`; const testing = proxyInFlight.has(key); return `<article class="proxy-test-result" data-test-id="${escapeHtml(test.id)}"><span class="proxy-result-icon">${escapeHtml(test.icon)}</span><div class="proxy-result-copy"><strong>${escapeHtml(test.name)}</strong><small>${escapeHtml(test.url)}</small></div><span class="proxy-result-latency">${escapeHtml(proxyResults.get(key) || '未测试')}</span><button type="button" class="secondary-button small proxy-run-test" ${testing ? 'disabled' : ''}>${testing ? '测试中…' : '测试'}</button></article>`; }).join('') : '<p class="field-help">还没有测试目标，请到配置页添加。</p>';
+  const markup = tests.map(test => {
+    const {sample, testing} = mirrors.proxyState(test.url);
+    const latency = testing ? '测试中…' : !sample ? '未测试' : sample.stale ? '已过期'
+      : sample.error || (sample.ms + ' ms' + (sample.firstError ? ' · 重试成功' : ''));
+    const style = !sample || testing || sample.stale ? 'net-muted' : sample.error ? 'net-bad' : 'net-time';
+    return `<article class="proxy-test-result" data-test-id="${escapeHtml(test.id)}">
+      <span class="proxy-result-icon">${escapeHtml(test.icon)}</span>
+      <div class="proxy-result-copy"><strong>${escapeHtml(test.name)}</strong><small>${escapeHtml(test.url)}</small></div>
+      <span class="proxy-result-latency ${style}">${escapeHtml(latency)}</span>
+      <button type="button" class="secondary-button small proxy-run-test" ${enabled ? '' : 'disabled'}>${sample ? '复测' : '测试'}</button>
+    </article>`;
+  }).join('') || '<p class="field-help">还没有测试目标，请到配置页添加。</p>';
+  if (lastProxyMarkup !== markup) container.innerHTML = lastProxyMarkup = markup;
 }
 const tabs = document.querySelectorAll('#dashboard [data-tab]');
 let activeTab = 'overview';
@@ -165,6 +186,7 @@ function setTab(name) {
   const tabLabel = document.querySelector(`#dashboard [data-tab="${name}"]`)?.textContent || name;
   $('breadcrumb').textContent = overview ? '工作台' : name === 'connections' ? tabLabel : `${$('editor-title').textContent} · ${tabLabel}`;
   $('host-form').hidden = name === 'mirrors';
+  if (name === 'operations') renderProxyTestResults();
   if (name === 'mirrors') mirrors.open(hosts.find(entry => entry.host.id === selectedId));
   $('workspace').scrollTop = 0;
 }
@@ -174,9 +196,9 @@ function emptyForm(tab = 'basic') {
   $('new-template').replaceChildren(new Option('仅保存主机', ''),
     ...mirrors.templates().map(t => new Option(t.name, t.name)));
   $('docker-config').value = '';
-  $('test-ssh').disabled = $('test-proxy').disabled = true;
+  $('test-ssh').disabled = true;
   selectedId = null; $('host-form').reset(); $('id').value = `host-${Date.now()}`; $('port').value = 22; $('remote-port').value = 18080; $('auto-reconnect').checked = true; $('proxy-host').value = '127.0.0.1'; $('proxy-port').value = 7890;
-  renderProxyTestEditors(defaultProxyTests()); renderProxyTestResults(defaultProxyTests());
+  renderProxyTestEditors(defaultProxyTests());
   $('editor-title').textContent = '新增主机'; $('editor-subtitle').textContent = '配置 SSH 连接和本地代理来源'; $('connection-badge').className = 'status-badge stopped'; $('connection-status').textContent = '未连接'; $('delete').hidden = true; document.querySelectorAll('.host-item').forEach((item) => item.classList.remove('selected'));
   $('generate-docker').disabled = true;
   setTab(tab);
@@ -189,7 +211,7 @@ function edit(item, tab = 'basic') {
   formDirty = false;
   $('docker-config').value = $('docker-daemon-config').value = '';
   selectedId = host.id; $('id').value = host.id; $('name').value = host.name; $('host').value = host.host; $('username').value = host.username; $('port').value = host.port; $('remote-port').value = host.remote_port; $('auto-connect').checked = !!host.auto_connect; $('auto-reconnect').checked = host.auto_reconnect; $('identity-file').value = host.identity_file || ''; $('ssh-config').value = host.ssh_config || ''; $('proxy-jump').value = host.proxy_jump || ''; $('docker-mirrors').value = (host.docker_registry_mirrors || []).join('\n');
-  renderProxyTestEditors(host.proxy_tests || defaultProxyTests()); renderProxyTestResults(host.proxy_tests || defaultProxyTests());
+  renderProxyTestEditors(host.proxy_tests || defaultProxyTests());
   $('proxy-kind').value = host.local_proxy.kind; $('proxy-host').value = host.local_proxy.host; $('proxy-port').value = host.local_proxy.port; $('editor-title').textContent = host.name; $('editor-subtitle').textContent = `${host.username}@${host.host}:${host.port}`; $('delete').hidden = false;
   setTab(tab);
   updateActions(item);
@@ -205,22 +227,24 @@ function updateActions({host, status, error, traffic, forward_failed}) {
   const applied = host.applied_changes.find(change => change.target === 'shell');
   const busy = shellInFlight.has(host.id);
   $('test-ssh').disabled = formDirty;
-  const firstProxyTest = host.proxy_tests?.[0]?.id;
-  $('test-proxy').disabled = formDirty || !running || (firstProxyTest && proxyInFlight.has(`${selectedId}:${firstProxyTest}`));
   $('start').disabled = formDirty || running || connecting || reconnecting;
   $('stop').disabled = !running && !connecting && !reconnecting;
   const legacy = isLegacyShell(applied);
+  $('apply-shell').hidden = !!applied?.pending;
   $('apply-shell').textContent = legacy ? '升级为命令模式' : '应用到 Shell';
   $('apply-shell').disabled = formDirty || !running || (!!applied && !legacy) || busy;
-  $('shell-description').textContent = legacy ? '旧版会自动设置代理，升级后可手动启停'
+  $('shell-description').textContent = applied?.pending ? '上次写入结果未知，请检查 SSH 后移除本机的配置块。'
+    : legacy ? '旧版会自动设置代理，升级后可手动启停'
     : applied && !applied.pending ? '仅当前终端生效，关闭代理保留隧道' : '安装 Bash 命令，按需开启当前终端代理';
   $('shell-usage').hidden = legacy || !!applied?.pending;
   $('apply-shell').setAttribute('aria-describedby', $('shell-usage').hidden ? 'shell-description' : 'shell-usage');
   $('copy-activate').hidden = !applied || legacy || !!applied.pending;
   $('copy-activate').disabled = busy || !running || formDirty;
   $('remove-shell').disabled = !applied || busy;
+  $('remove-shell').textContent = applied?.pending ? '核对并移除配置块' : '移除并恢复';
+  $('remove-shell').className = applied?.pending ? 'secondary-button small' : 'text-button small';
   $('generate-docker').disabled = formDirty;
-  const shellStatus = busy ? '正在处理 Shell 配置…' : applied?.pending ? 'Shell 结果待确认，请移除并恢复'
+  const shellStatus = busy ? '正在处理 Shell 配置…' : applied?.pending ? 'Shell 写入结果待确认'
     : !applied ? 'Shell 未配置' : legacy ? '旧版 Shell 自动代理'
     : running ? 'Shell 命令已安装' : 'Shell 命令已安装，隧道未连接';
   const issue = running ? traffic?.error : error;
@@ -233,7 +257,7 @@ function updateActions({host, status, error, traffic, forward_failed}) {
   badge.title = error || '';
   $('connection-status').textContent = status === 'connected' ? '隧道已连接' : status === 'connecting' ? '正在连接' : status === 'reconnecting' ? '正在重连' : '未连接';
   $('dirty').hidden = !formDirty;
-  renderProxyTestResults(host.proxy_tests || defaultProxyTests());
+  if (activeTab === 'operations') renderProxyTestResults();
   updateRoutePreview();
   renderPortCheck();
 }
@@ -414,7 +438,8 @@ async function changeShell(id, apply) {
   if (upgrade && !await confirmAction('升级为命令模式？',
     '将核对原操作记录，并把旧版自动代理替换为 Bash 函数。已有终端会保留旧的代理变量，升级后请重新登录服务器。', '确认升级', false)) return;
   if (!apply && !await confirmAction(`移除「${item.host.name}」的 Shell 配置？`,
-    '将检查配置归属并保留外部修改。已打开的终端不受影响。', '移除并恢复')) return;
+    applied?.pending ? '将核对配置归属，仅移除本机标记完整的配置块。其他内容保持原样，不会用备份覆盖整个 .bashrc。'
+      : '将检查配置归属并保留外部修改。已打开的终端不受影响。', '移除并恢复')) return;
   shellInFlight.add(id);
   render();
   if (id === selectedId) updateActions(item);
@@ -474,8 +499,8 @@ async function refresh() {
     else if (activeTab === 'connections') renderConnections();
     $('last-refresh').textContent = `刚刚同步 · ${new Date().toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}`;
     const current = hosts.find(item => item.host.id === selectedId);
-    if (current) updateActions(current);
     if (current) mirrors.updateTunnel(current);
+    if (current) updateActions(current);
   } catch (error) {
     if (version !== refreshVersion) return;
     $('last-refresh').textContent = '同步失败';
@@ -778,36 +803,11 @@ $('delete').onclick = async () => {
   finally { $('delete').disabled = false; }
 };
 $('test-ssh').onclick = async () => { if (!selectedId) return message('请先保存并选择主机', true); try { message(await invoke('test_ssh', { id: selectedId })); } catch (error) { message(String(error), true); } };
-$('test-proxy').onclick = async () => { const item = hosts.find(entry => entry.host.id === selectedId); const test = item?.host.proxy_tests?.[0]; if (!test) return message('没有配置代理测试目标', true); await runProxyTest(test); };
-$('proxy-test-results').onclick = async (event) => {
+$('proxy-test-results').onclick = event => {
   const button = event.target.closest('.proxy-run-test');
-  if (!button) return;
-  const item = hosts.find(entry => entry.host.id === selectedId);
-  const test = item?.host.proxy_tests?.find(entry => entry.id === button.closest('[data-test-id]')?.dataset.testId);
-  if (test) await runProxyTest(test);
+  if (button) mirrors.quickTest(button.closest('[data-test-id]').dataset.testId);
 };
-async function runProxyTest(test) {
-  if (!selectedId) return;
-  const hostId = selectedId;
-  const key = `${hostId}:${test.id}`;
-  if (proxyInFlight.has(key)) return;
-  proxyInFlight.add(key);
-  proxyResults.set(key, '测试中…'); renderProxyTestResults(hosts.find(item => item.host.id === hostId)?.host.proxy_tests || []);
-  try {
-    const result = await invoke('test_proxy_target', { id: hostId, target: test });
-    proxyResults.set(key, `${result.latency_ms} ms`);
-  } catch (error) { proxyResults.set(key, '失败'); if (selectedId === hostId) message(String(error), true); }
-  proxyInFlight.delete(key);
-  renderProxyTestResults(hosts.find(item => item.host.id === selectedId)?.host.proxy_tests || []);
-}
-$('test-all-proxy').onclick = async () => {
-  const id = selectedId;
-  const tests = hosts.find(item => item.host.id === id)?.host.proxy_tests || [];
-  for (const test of tests) {
-    if (selectedId !== id) break;
-    await runProxyTest(test);
-  }
-};
+$('test-all-proxy').onclick = () => mirrors.quickTest();
 $('start').onclick = () => changeTunnel(selectedId, true);
 $('stop').onclick = () => changeTunnel(selectedId, false);
 $('apply-shell').onclick = () => changeShell(selectedId, true);

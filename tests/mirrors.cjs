@@ -30,10 +30,21 @@ test('mirror scans, custom library, preview, cancellation, rollback and host iso
     });
     window.__TAURI__ = {core:{invoke: async (command, args) => {
       if (command === 'list_hosts') return structuredClone(hosts);
+      if (command === 'test_ssh') { window.sshChecked = args.id; return 'SSH 连接成功'; }
       if (command !== 'mirror_operation') throw Error(command);
       const r = args.request;
       window.calls.push(structuredClone(args));
-      if (r.action === 'scan') return {info:{system:'Debian 12',arch:'amd64',suite:'bookworm'},apt:report('apt'),pip:report('pip',r.venv)};
+      if (r.action === 'scan') {
+        if (window.sshDown) throw 'SSH 命令超时';
+        const apt = report('apt');
+        if (window.recovery) {
+          apt.recovery = {kind:window.recovery, path:'/etc/apt/sources.list', expected:'d'.repeat(64), backup:'/var/lib/proxygo/mirrors/apt/backup'};
+          apt.managed = window.recovery !== 'owner';
+          apt.pending = window.recovery === 'pending';
+          apt.blocked = apt.pending ? '' : '禁止覆盖';
+        }
+        return {info:{system:'Debian 12',arch:'amd64',suite:'bookworm'},apt,pip:report('pip',r.venv)};
+      }
       if (r.action === 'test') return {results:r.urls.map((url,i) => i === 2 ? {url,error:'HTTP 404'} : {url,ms:30+i,kbps:560})};
       if (r.action === 'preview' && r.mode === 'reset') {
         if (window.blocked && r.tool === 'apt') throw '配置归属冲突';
@@ -173,6 +184,38 @@ test('mirror scans, custom library, preview, cancellation, rollback and host iso
   await page.click('#mirror-confirm');
   await page.waitForSelector('#mirror-status.error');
   assert.match(await page.textContent('#mirror-status'), /已回滚/);
+  const writes = () => page.evaluate(() => window.calls.filter(c => c.request.action === 'apply').length);
+  const before = await writes();
+  await page.evaluate(() => {window.recovery='owner';});
+  await page.click('#mirror-scan');
+  await act('handoff');
+  assert.match(await page.evaluate(() => window.copied), /原设备.*APT/);
+  assert.ok(await page.isDisabled('[data-act=set]'));
+  for (const kind of ['modified', 'backup']) {
+    await page.evaluate(kind => { window.recovery = kind; }, kind);
+    await act('rescan');
+    assert.ok(await page.isDisabled('[data-act=restore]'));
+    await act('inspect');
+    assert.match(await page.textContent('#mirror-dialog-fields'), /SHA-256/);
+    await page.click('#mirror-confirm');
+    const path = kind === 'backup' ? '/var/lib/proxygo/mirrors/apt/backup' : '/etc/apt/sources.list';
+    await page.waitForFunction(path => window.copied === path, path);
+  }
+  await page.evaluate(() => {window.sshDown=true;});
+  await page.click('#mirror-scan');
+  await page.waitForSelector('#mirror-reconnect:visible');
+  await page.evaluate(() => {window.sshDown=false;window.recovery='pending';});
+  await page.click('#mirror-reconnect-button');
+  await page.waitForSelector('.mirror-recovery [data-act=restore]:visible');
+  assert.equal(await page.evaluate(() => window.sshChecked), 'dev');
+  assert.ok(await page.isDisabled('[data-act=clean]'));
+  assert.ok(await page.isHidden('#mirror-reconnect'));
+  if (process.env.RECOVERY_SCREEN) await page.screenshot({path:'target/recovery-021.png'});
+  await act('restore');
+  await page.waitForSelector('#mirror-dialog[open]');
+  assert.match(await page.textContent('#mirror-dialog-title'), /恢复原配置/);
+  await page.click('#mirror-dialog [value="cancel"]');
+  assert.equal(await writes(),before);
   await page.locator('[data-action="edit"]').last().click();
   await tab.click();
   assert.equal(await page.locator('.mirror-candidate').count(), 0);

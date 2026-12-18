@@ -231,7 +231,12 @@ class MirrorTests(unittest.TestCase):
         self.perform(self.apt())
         with self.assertRaisesRegex(m.Problem, '归属冲突'):
             self.plan(self.apt(), 'restore', '', 'foreign')
+        self.assertEqual(m.Transaction(self.apt(), 'foreign').scan()['recovery'], {'kind': 'owner'})
         self.sources.write_bytes(b'# changed\n')
+        changed = m.Transaction(self.apt(), 'device').scan()['recovery']
+        self.assertEqual(changed['kind'], 'modified')
+        self.assertEqual(changed['path'], str(self.sources))
+        self.assertEqual(len(changed['expected']), 64)
         with self.assertRaisesRegex(m.Problem, '外部修改'):
             self.perform(self.apt(), 'restore', '')
         self.assertEqual(self.sources.read_bytes(), b'# changed\n')
@@ -262,15 +267,34 @@ class MirrorTests(unittest.TestCase):
         finally:
             os.close(fd)
         (tool.store / m.digest(LINE)).write_text('bad')
+        status = m.Transaction(self.apt(), 'device').scan()
+        self.assertEqual(status['recovery']['kind'], 'backup')
+        self.assertEqual(status['recovery']['backup'], str(tool.store / m.digest(LINE)))
+        self.assertIn('备份丢失', status['blocked'])
+        with self.assertRaisesRegex(m.Problem, '备份丢失'):
+            self.plan(self.apt(), 'reset', '')
         with self.assertRaisesRegex(m.Problem, '备份丢失'):
             self.perform(self.apt(), 'restore', '')
         self.assertIn(URL, self.sources.read_text())
+        (tool.store / m.digest(LINE)).write_bytes(LINE)
+        self.assertIsNone(m.Transaction(self.apt(), 'device').scan()['recovery'])
+
+    def test_unprivileged_apt_scan_defers_private_backup_check_to_admin(self):
+        self.perform(self.apt())
+        with patch.object(m.Transaction, 'original', side_effect=PermissionError), patch.object(m.os, 'geteuid', return_value=1000):
+            status = m.Transaction(self.apt(), 'device').scan()
+            self.assertFalse(status['blocked'])
+            self.assertTrue(status['managed'])
+        (self.apt().store / m.digest(LINE)).unlink()
+        self.assertEqual(m.Transaction(self.apt(), 'device').scan()['recovery']['kind'], 'backup')
 
     def test_interrupt_recovery_and_symlink_refusal(self):
         m.Apt.verify.side_effect = KeyboardInterrupt
         with self.assertRaises(KeyboardInterrupt):
             self.perform(self.apt())
-        self.assertTrue(m.Transaction(self.apt(), 'device').scan()['pending'])
+        status = m.Transaction(self.apt(), 'device').scan()
+        self.assertTrue(status['pending'])
+        self.assertEqual(status['recovery']['kind'], 'pending')
         self.perform(self.apt(), 'restore', '')
         self.assertEqual(self.sources.read_bytes(), LINE)
         (self.parts / 'bad.list').symlink_to(self.sources)
@@ -508,6 +532,17 @@ class MirrorTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
+    def test_quick_check_only_uses_health_proxy_route(self):
+        proxy = 'http://127.0.0.1:18080'
+        request = dict(action='quick', url='https://example.org/', proxy=proxy)
+        with patch.object(m, 'platform_info') as info, patch.object(m, 'web_probe') as probe:
+            probe.side_effect = [dict(error='连接中断', retryable=True), dict(ms=35)]
+            self.assertEqual(m.execute(request), dict(ms=35, firstError='连接中断'))
+            self.assertEqual([call.args for call in probe.call_args_list], [(request['url'], proxy)] * 2)
+            with self.assertRaisesRegex(m.Problem, '请先开启'):
+                m.execute(dict(request, proxy=''))
+            info.assert_not_called()
+
     def standalone(self, fake_curl=''):
         script = Path(m.__file__).with_name('proxy_check.sh').read_text()
         # No external programs are available. The fake reports each call on stderr.

@@ -17,7 +17,9 @@ test('health, template persistence, preview and independent multi-host applicati
     Object.defineProperty(navigator, 'clipboard', {value:{writeText:async text => {window.copy = text;}}});
     const fixtures = ['dev','lab'].map(id => ({status:'stopped', host:{
       id, name:id === 'dev' ? '研发服务器' : '测试服务器', username:'developer', host:id+'.example.org', port:22,
-      remote_port:18080, local_proxy:{kind:'http',host:'127.0.0.1',port:7890}, applied_changes:[], proxy_tests:[],
+      remote_port:18080, local_proxy:{kind:'http',host:'127.0.0.1',port:7890}, applied_changes:[],
+      proxy_tests:[{id:'google',name:'搜索',icon:'G',url:'https://www.google.com/generate_204'},
+        {id:'github',name:'GitHub',icon:'H',url:'https://github.com'}],
     }}));
     const data = tool => ({
       candidates:['官方源','清华大学','中国科学技术大学','阿里云'].map((name,i) => ({name,url:'https://mirror'+i+'.org/'+tool})),
@@ -36,6 +38,11 @@ test('health, template persistence, preview and independent multi-host applicati
         fixtures.push({host: structuredClone(args.host), status:'stopped'});
         return;
       }
+      if (command === 'test_proxy_target') {
+        (window.quickCalls ||= []).push(structuredClone(args));
+        if (window.waitQuick) await new Promise(resolve => {window.finishQuick = resolve;});
+        return {ms:args.targetId === 'google' ? 99 : 111};
+      }
       if (command !== 'mirror_operation') throw Error(command);
       window.calls.push(structuredClone(args));
       const {id, request:r} = args;
@@ -47,10 +54,10 @@ test('health, template persistence, preview and independent multi-host applicati
         if (r.focus && window.retestError) throw 'SSH 命令超时';
         const rows = [
           {key:'apt',tool:'apt',name:'APT',direct:{ms:200,url:'https://mirror0.org/apt'},proxy:window.tunnel?{ms:80}:null,mirrors:[best],best,choice:'best'},
-          {key:'1'.repeat(64),name:'GitHub',direct:{error:'连接超时'},proxy:window.tunnel?{ms:64}:null,mirrors:[],choice:window.tunnel?'proxy':null},
+          {key:'1'.repeat(64),name:'GitHub',url:'https://github.com/',direct:{error:'连接超时'},proxy:window.tunnel?{ms:64}:null,mirrors:[],choice:window.tunnel?'proxy':null},
           {key:'2'.repeat(64),name:'Docker Hub',direct:{ms:300},proxy:window.tunnel?{ms:350}:null,mirrors:[],choice:'direct'},
           {key:'3'.repeat(64),name:'Hugging Face',direct:{error:'DNS 解析失败'},proxy:window.tunnel?{ms:200}:null,mirrors:[],choice:window.tunnel?'proxy':null},
-          {key:'4'.repeat(64),name:'Google',direct:{error:'TLS 握手失败'},proxy:!window.tunnel?null:r.focus?
+          {key:'4'.repeat(64),name:'Google',url:'https://www.google.com/generate_204',direct:{error:'TLS 握手失败'},proxy:!window.tunnel?null:r.focus?
             {ms:777,firstError:'代理或 TLS 握手超时'}:{error:'等待响应超时',firstError:'代理连接超时'},mirrors:[],choice:window.tunnel && r.focus?'proxy':null},
         ];
         const health = {tunnel:!!window.tunnel,proxy:window.tunnel?'http://127.0.0.1:18080':'',
@@ -76,7 +83,17 @@ test('health, template persistence, preview and independent multi-host applicati
   const writes = () => page.evaluate(() => window.calls.filter(c => c.request.action === 'apply'));
   const view = name => page.click('[data-view="'+name+'"]');
   await page.locator('.host-summary').first().click();
+  const quick = page.locator('[data-test-id=google]');
+  assert.ok(await quick.locator('button').isDisabled());
+  assert.equal(await page.locator('#test-proxy').count(),0);
+  await page.evaluate(async () => {window.tunnel=true; await refresh();});
+  await quick.locator('button').click();
+  await quick.getByText('99 ms').waitFor();
+  assert.deepEqual(await page.evaluate(() => window.quickCalls), [{id:'dev',targetId:'google'}]);
   await page.click('#open-health');
+  assert.match(await page.textContent('.net-samples'), /搜索.*99 ms/s);
+  await page.evaluate(async () => {window.tunnel=false; await refresh();});
+  assert.ok(await page.isHidden('.net-samples'));
   assert.equal(await page.evaluate(() => window.calls.length),0);
   await net('run');
   await page.waitForSelector('.net-head');
@@ -113,12 +130,27 @@ test('health, template persistence, preview and independent multi-host applicati
   assert.equal(last.request.focus, '4'.repeat(64));
   assert.equal(last.request.action, 'health');
   assert.equal(last.request.url, undefined);
+  await page.click('[data-tab=operations]');
+  assert.match(await quick.textContent(), /777 ms/);
+  assert.match(await page.textContent('[data-test-id=github]'), /64 ms/);
+  await quick.locator('button').click();
+  await quick.getByText('99 ms').waitFor();
+  await page.click('#open-health');
+  assert.match(await google.textContent(), /99 ms/);
+  assert.match(await google.textContent(), /TLS 握手失败/);
   await page.evaluate(async () => {window.tunnel=false; await refresh();});
   assert.match(await page.textContent('.net-route'),/当前隧道已断开/);
   await page.evaluate(async () => {window.tunnel=true; await refresh();});
   assert.match(await page.textContent('.net-stale'), /结果已过期/);
   assert.doesNotMatch(await page.textContent('#mirror-body'), /代理可达/);
   assert.equal(await page.locator('[data-net=choose]').count(),0);
+  await page.click('[data-tab=operations]');
+  assert.match(await quick.textContent(), /已过期/);
+  await quick.locator('button').click();
+  await quick.getByText('99 ms').waitFor();
+  await page.click('#open-health');
+  assert.match(await google.textContent(), /仅测代理/);
+  assert.doesNotMatch(await google.textContent(), /TLS 握手失败/);
   await net('run');
   await page.waitForSelector('[data-net=choose]');
   await page.evaluate(async () => {window.startedAt = 2; await refresh();});
@@ -143,9 +175,28 @@ test('health, template persistence, preview and independent multi-host applicati
   await net('run');
   await page.waitForSelector('.net-stale',{state:'detached'});
   await page.setViewportSize({width:900,height:620});
+  assert.ok(await page.isHidden('.net-head'));
+  assert.ok(await google.locator('.net-label').first().isVisible());
+  assert.equal(await google.evaluate(el => getComputedStyle(el).fontSize), '13px');
   assert.ok(await page.evaluate(() => [...document.querySelectorAll('.net-grid, #workspace')].every(el => el.scrollWidth <= el.clientWidth)));
-  if (process.env.NET_SCREEN) await page.locator('#mirror-body').screenshot({path:'target/health-narrow.png'});
+  if (process.env.NET_SCREEN) {
+    await page.evaluate(() => {document.getElementById('workspace').scrollTop = 0;});
+    await page.screenshot({path:'target/health-narrow.png'});
+  }
   await page.setViewportSize({width:1120,height:760});
+  assert.ok(await page.isVisible('.net-head'));
+  assert.ok(await google.locator('.net-label').first().isHidden());
+  await page.click('[data-tab=operations]');
+  await page.evaluate(() => { window.waitQuick = true; window.quickCalls = []; });
+  await page.click('#test-all-proxy');
+  await page.waitForFunction(() => !!window.finishQuick);
+  await page.evaluate(async () => { window.startedAt = 4; await refresh(); window.finishQuick(); });
+  await page.waitForSelector('#test-all-proxy:enabled');
+  assert.equal(await page.evaluate(() => window.quickCalls.length),1);
+  assert.match(await quick.textContent(), /已过期/);
+  await page.click('#open-health');
+  await net('run');
+  await page.waitForSelector('[data-net=choose]');
   if (process.env.NET_SCREEN) await page.locator('#mirror-body').screenshot({path:'target/health-screen.png'});
   await net('choose');
   assert.ok(await page.isChecked('#mirror-option-2'));

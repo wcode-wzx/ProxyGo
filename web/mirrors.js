@@ -10,7 +10,7 @@ const mirrors = (() => {
   const q = text => "'" + text.replaceAll("'", "'\\''") + "'";
   let current;
   const views = document.getElementById('mirror-views');
-  const network = createNetworkViews({esc, request, task, render, modal, scan, labels, sessions,
+  const network = createNetworkViews({esc, request, task, render, modal, scan, labels, sessions, rememberProxy,
     visible: s => s === current && activeTab === 'mirrors' && selectedId === s.id});
 
   function sessionKey(host) {
@@ -21,6 +21,7 @@ const mirrors = (() => {
     s.generation++;
     s.expiredBecause = reason;
     for (const row of s.report?.health?.rows || []) row.stale = true;
+    for (const sample of s.samples.values()) sample.stale = true;
     s.results = {};
   }
 
@@ -29,6 +30,7 @@ const mirrors = (() => {
       expire(current, '已切换主机');
       current = null;
     }
+    if (!current && id) open(hosts.find(item => item.host.id === id));
   }
 
   function updateTunnel(item) {
@@ -36,7 +38,7 @@ const mirrors = (() => {
     if (current.key !== sessionKey(item.host)) {
       expire(current, '主机配置已更改');
       current = null;
-      if (activeTab === 'mirrors') open(item);
+      open(item);
       return;
     }
     const signature = JSON.stringify([item.status, item.connected_at, item.disconnected_at, item.reconnect_count]);
@@ -64,11 +66,69 @@ const mirrors = (() => {
     if (!item) return;
     const key = sessionKey(item.host);
     if (!sessions.has(key)) {
-      sessions.set(key, {generation: 0, id: item.host.id, key, tool: 'apt', venv: '', choices: {}, results: {}, tunnel: false});
+      sessions.set(key, {generation: 0, id: item.host.id, key, tool: 'apt', venv: '', choices: {}, results: {}, samples: new Map(), tunnel: false});
     }
     current = sessions.get(key);
     updateTunnel(item);
-    render(current);
+    if (activeTab === 'mirrors') render(current);
+  }
+
+  // Only bare origins have an optional trailing slash. Paths may denote different resources.
+  function siteKey(url) {
+    return /^https?:\/\/[^/?#]+$/.test(url) ? url + '/' : url;
+  }
+  function proxyState(url) {
+    const key = siteKey(url);
+    return {sample: current?.samples.get(key), testing: current?.quick === key};
+  }
+  function rememberProxy(s, row) {
+    if (row.url && row.proxy && !row.proxy.skipped) {
+      s.samples.set(siteKey(row.url), {...row.proxy, name:row.name});
+    }
+  }
+  async function quickTest(targetId) {
+    const s = current;
+    const connected = () => hosts.some(item => item.host.id === s.id && item.status === 'connected');
+    if (!s || s.busy || s.quick || formDirty || !connected()) return;
+    const generation = s.generation;
+    const valid = () => current === s && s.generation === generation && connected();
+    const tested = new Set();
+    try {
+      for (const target of s.host.proxy_tests) {
+        if (!valid()) break;
+        const key = siteKey(target.url);
+        if ((targetId && target.id !== targetId) || tested.has(key)) continue;
+        tested.add(key);
+        s.quick = key;
+        renderProxyTestResults();
+        render(s);
+        let sample;
+        try { sample = await invoke('test_proxy_target', {id:s.id, targetId:target.id}); }
+        catch (error) { sample = {error:String(error)}; }
+        await refresh();
+        if (!valid() || refreshError) break;
+        rememberProxy(s, {url:target.url, name:target.name, proxy:sample});
+        const row = s.report?.health?.rows.find(r => r.url && siteKey(r.url) === key);
+        if (!row) continue;
+        s.report.health.tunnel = true;
+        s.report.health.proxy = remoteProxyUrl(s.host);
+        row.proxy = sample;
+        row.retestedAt = new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+        if (row.stale || row.partial) {
+          // A proxy-only check cannot revalidate an old direct measurement.
+          Object.assign(row, {stale:false, partial:true, direct:null, choice:null});
+        } else {
+          const direct = !row.direct.error;
+          row.choice = !sample.error && (!direct || sample.ms < row.direct.ms) ? 'proxy' : direct ? 'direct' : null;
+        }
+      }
+    } finally {
+      s.quick = '';
+      if (current === s) {
+        renderProxyTestResults();
+        render(s);
+      }
+    }
   }
 
   function settings(data) {
@@ -85,8 +145,15 @@ const mirrors = (() => {
       ...src, custom: i >= data.candidates.length, star: stars.includes(src.url),
     })).sort((a, b) => Number(b.star) - Number(a.star));
   }
-  function request(s, action, fields = {}) {
-    return invoke('mirror_operation', {id: s.id, request: {action, tool: s.tool, venv: s.venv, ...fields}});
+  async function request(s, action, fields = {}) {
+    try {
+      return await invoke('mirror_operation', {id: s.id, request: {action, tool: s.tool, venv: s.venv, ...fields}});
+    } catch (error) {
+      if (/ssh[:： ]+(?:命令超时|退出码|connect|could not resolve)|连接中断|远端未返回完整|connection (closed|reset|timed out)|broken pipe|permission denied \(publickey/i.test(String(error))) {
+        s.interrupted = true;
+      }
+      throw error;
+    }
   }
   async function task(s, status, fn) {
     if (s.busy) return;
@@ -95,7 +162,11 @@ const mirrors = (() => {
     render(s);
     try { await fn(); }
     catch (error) { s.error = String(error); }
-    finally { s.busy = ''; render(s); }
+    finally {
+      s.busy = '';
+      render(s);
+      if (current === s && activeTab === 'operations') renderProxyTestResults();
+    }
   }
   async function scan(s, action = 'scan') {
     if (action !== 'health') {
@@ -104,10 +175,12 @@ const mirrors = (() => {
     }
     const generation = s.generation;
     const report = await request(s, action);
+    s.interrupted = false;
     s.report = report;
     s.results = {};
     if (s.report.health) {
       s.tunnel = false;
+      for (const row of s.report.health.rows) rememberProxy(s, row);
       for (const row of s.report.health.rows.filter(row => row.tool)) {
         s.results[row.tool] = Object.fromEntries([row.direct, ...row.mirrors].map(r => [r.url, r]));
       }
@@ -150,10 +223,11 @@ const mirrors = (() => {
   }
 
   function diagnostics(s, data) {
-    const warnings = [data.blocked, data.pending && '检测到中断的操作，请恢复原配置。', ...data.issues].filter(Boolean);
+    const warnings = [!data.recovery && data.blocked, ...data.issues].filter(Boolean);
     return `<article class="mirror-section">
       ${scope(s) || '<h3>系统软件源 · 全部用户</h3>'}
       <p class="mirror-note">写入范围 · ${esc(data.scope)}${s.tool === 'apt' ? '　保留安全更新源与第三方仓库' : ''}</p>
+      ${recoveryPanel(data)}
       ${data.origins?.length ? `<details open><summary>可能设置环境变量的位置</summary>
         ${data.origins.map(o => `<div class="mirror-line"><span>${esc(o.key)}</span><span>${esc(o.file)} · 第 ${Number(o.line)} 行</span></div>`).join('')}
       </details>` : ''}
@@ -166,6 +240,36 @@ const mirrors = (() => {
         ${data.history.map(row => `<div class="mirror-line"><span>${esc(new Date(row.time * 1000).toLocaleString())}</span><span>${esc(row.event)}</span></div>`).join('')}
         </details>` : ''}
     </article>`;
+  }
+
+  function recoveryPanel(data) {
+    const kind = data.recovery?.kind || (data.pending && !data.blocked && 'pending');
+    if (!kind) return '';
+    const actions = {
+      owner: ['配置由其他设备管理', '请原设备或原主机条目先恢复，再重新扫描。', 'handoff', '复制交接说明'],
+      modified: ['检测到外部修改', '请核对当前文件和上次记录，保留其他人的更改。', 'inspect', '查看文件与校验值'],
+      backup: ['首次备份无法通过校验', '请从可信副本找回首次备份，校验通过前不能覆盖当前文件。', 'inspect', '查看备份位置'],
+      pending: ['上次操作未完成', '先预览首次备份涉及的文件，确认后再恢复。', 'restore', '预览恢复原配置'],
+    };
+    const [title, detail, action, label] = actions[kind];
+    return `<div class="mirror-warning mirror-recovery" role="status"><strong>${title}</strong>
+      <p>${esc(detail)}</p><div class="mirror-actions">
+      <button class="secondary-button small" data-act="${action}">${label}</button>
+      <button class="mirror-link" data-act="rescan">重新核对</button></div></div>`;
+  }
+
+  async function inspectRecovery(s, data) {
+    const rec = data.recovery;
+    const backup = rec.kind === 'backup';
+    const path = backup ? rec.backup || rec.directory : rec.path;
+    const fields = [['配置文件',rec.path], ['备份位置',backup && path],
+      rec.expected === 'missing' ? ['记录的状态', '文件不存在'] : ['记录的 SHA-256',rec.expected]];
+    const copy = await modal(`${labels[s.tool]} · ${backup ? '核对首次备份' : '核对外部修改'}`,
+      backup ? '请管理员核对备份。找回原始副本后重新扫描，请勿用当前配置覆盖备份。'
+        : '在远程终端核对文件和校验值，再与修改者确认。ProxyGo 不会强制覆盖。',
+      fields.filter(([,v]) => v).map(([k,v]) => `<p>${k}<br><code>${esc(v)}</code></p>`).join(''),
+      '复制核对路径');
+    if (copy && current === s) await copyText(path, '已复制远程路径。');
   }
 
   function candidateRow(c, i, choice, result, best) {
@@ -201,7 +305,7 @@ const mirrors = (() => {
         <div class="mirror-actions">
           <button data-act="clean" class="mirror-link" ${data.blocked || data.pending ? 'disabled' : ''}>${s.tool === 'apt' ? '清理重复项' : '清理索引设置'}</button>
           <button data-act="official" class="mirror-link" ${data.blocked || data.pending ? 'disabled' : ''}>恢复官方源</button>
-          <button data-act="restore" class="mirror-link" ${!data.managed || data.blocked ? 'disabled' : ''}>恢复原配置</button>
+          <button data-act="restore" class="mirror-link" ${data.pending ? 'hidden' : ''} ${!data.managed || data.blocked ? 'disabled' : ''}>恢复原配置</button>
         </div>
         <div class="mirror-actions">
           <button data-act="temporary" class="secondary-button small">复制临时命令</button>
@@ -216,6 +320,10 @@ const mirrors = (() => {
     status.hidden = !s.error && !s.busy && !s.notice;
     status.classList.toggle('error', !!s.error);
     status.textContent = s.error || s.busy || s.notice || '';
+    const pending = !s.report && s.host.applied_changes.some(change => change.pending && change.target.startsWith('mirror:'));
+    const interrupted = s.interrupted || pending;
+    $('mirror-reconnect').hidden = !interrupted || !!s.busy;
+    $('mirror-reconnect-note').textContent = s.interrupted ? 'SSH 通信中断，操作结果可能未确认。' : '本机有待确认的镜像源操作。';
     resetButton.disabled = scanButton.disabled = !!s.busy;
     resetButton.hidden = scanButton.hidden = (s.view || 'sources') !== 'sources';
     for (const button of views.querySelectorAll('button')) {
@@ -241,6 +349,17 @@ const mirrors = (() => {
       : diagnostics(s,data) + library(s,data));
     if (s.busy) panel.querySelectorAll('button,input,select').forEach(el => {el.disabled = true;});
   }
+  document.getElementById('mirror-reconnect-button').onclick = () => {
+    const s = current;
+    task(s, '正在检查 SSH 并重新读取远程记录…', async () => {
+      await invoke('test_ssh', {id:s.id});
+      if (current !== s) return;
+      s.view = 'sources';
+      await scan(s);
+      s.tool = Object.keys(labels).find(tool => s.report[tool].recovery) || s.tool;
+      s.notice = 'SSH 已连通，已重新扫描。未重试写入。';
+    });
+  };
   panel.onchange = event => {
     const s = current;
     if (s.view === 'templates') return network.change(s, event.target);
@@ -452,6 +571,12 @@ PROXYGO_APT`;
         return task(s, '正在检查所选环境…', () => scan(s));
       }
       const data = s.report[s.tool];
+      if (act === 'rescan') return task(s, '正在核对远程文件与恢复记录…', () => scan(s));
+      if (act === 'inspect') return await inspectRecovery(s, data);
+      if (act === 'handoff') {
+        const note = `请在原设备的 ProxyGo 中检查「${s.host.name}」的 ${labels[s.tool]} 配置（${data.scope}），确认后使用「恢复原配置」。完成后请通知我重新扫描。`;
+        return copyText(note, '已复制交接说明，未发送给其他人。');
+      }
       if (act === 'unset') {
         const keys = data.overrides.filter(key => /^PIP_(INDEX_URL|EXTRA_INDEX_URL|NO_INDEX|CONFIG_FILE)$/.test(key));
         if (keys.length) await copyText('unset ' + keys.join(' '), '仅影响执行命令的终端，重新登录后可能再次生效。');
@@ -490,5 +615,6 @@ PROXYGO_APT`;
     selectView('templates');
     return network.click(current, {dataset:{net:'prepare'}});
   }
-  return {open, selectView, selectHost, initialize, updateTunnel, templates:network.templates};
+  return {open, selectView, selectHost, initialize, updateTunnel, templates:network.templates,
+    quickTest, proxyState, testing:() => !!(current?.quick || current?.busy)};
 })();

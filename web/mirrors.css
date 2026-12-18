@@ -21,6 +21,8 @@
 .mirror-section details { margin: 11px 0 0; }
 .mirror-line { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 12px; padding: 7px 0; border-top: 1px solid #253852; color: #b5c8e2; font-size: 12px; }
 .mirror-warning { margin: 12px 0 0; font-size: 12px; }
+.mirror-recovery p { margin: 5px 0 10px; line-height: 1.6; }
+#mirror-reconnect { margin: 0 0 12px; }
 .mirror-empty { padding: 40px 20px; text-align: center; border: 1px dashed #345075; border-radius: 12px; background: #101d31; }
 .mirror-empty strong { display: block; font: 600 12px ui-monospace,monospace; color: #83b7ff; margin-bottom: 10px; }
 .mirror-candidates { margin-top: 10px; }
@@ -70,6 +72,11 @@
 .net-head span:last-child { text-align: center; }
 .net-route code { color: #aecffe; font-size: 12px; }
 .net-grid .net-retry { margin-top: 2px; }
+.net-label { display: none; }
+.net-samples { margin-top: 16px; }
+.net-samples h3 { margin-bottom: 8px; }
+#proxy-test-hint { margin: -6px 0 12px; }
+.proxy-result-latency { max-width: 42%; overflow-wrap: anywhere; line-height: 1.5; }
 .net-time { color: #67daba; font-variant-numeric: tabular-nums; }
 .net-muted { color: #8299bb; }
 .net-advice { color: #accfff; }
@@ -94,7 +101,23 @@
   .net-checks { grid-template-columns: 1fr; gap: 8px; }
   .net-checks > div { padding: 12px; }
   .net-checks b { display: inline; margin-right: 10px; }
-  .net-grid { font-size: 11px; gap: 6px; }
-  .net-grid .mirror-link { font-size: 11px; }
+  .net-head { display: none; }
+  .net-grid:not(.net-head) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    align-items: start;
+    gap: 10px 12px;
+    padding: 12px 14px;
+    margin-top: 10px;
+    border: 1px solid #293e5c;
+    border-radius: 9px;
+    background: #0d192c;
+    font-size: 13px;
+  }
+  .net-grid > div:first-child { grid-column: 1 / 4; align-self: center; }
+  .net-grid > div:first-child small { display: inline; margin-left: 10px; }
+  .net-grid .net-retest { grid-area: 1 / 4; justify-self: end; min-width: 54px; padding: 0 12px; }
+  .net-grid .net-label { display: block; color: #94a9c7; font-size: 12px; margin-bottom: 4px; }
+  .net-grid .mirror-link { font-size: 13px; }
+  .net-grid small { font-size: 12px; }
 }
 .net-expired > div:nth-child(-n+4) { opacity: .58; }

@@ -1625,64 +1625,49 @@ async fn test_ssh(id: String, state: State<'_, AppState>) -> Result<String, Stri
     Ok("SSH 连接成功".into())
 }
 
-#[derive(Debug, Serialize)]
-struct ProxyTestResult {
-    latency_ms: u64,
-}
-
 #[tauri::command]
 async fn test_proxy_target(
     id: String,
-    target: ProxyTestTarget,
+    target_id: String,
     state: State<'_, AppState>,
-) -> Result<ProxyTestResult, String> {
+) -> Result<serde_json::Value, String> {
     let host = get_host(&state, &id)?;
-    tauri::async_runtime::spawn_blocking(move || probe_proxy(host, target))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-fn probe_proxy(host: HostConfig, target: ProxyTestTarget) -> Result<ProxyTestResult, String> {
-    validate_host(&host)?;
-    validate_host(&HostConfig {
-        proxy_tests: vec![target.clone()],
-        ..host.clone()
-    })?;
-    let url = proxy_url(&host);
-    let command = format!(
-        "set -- {} {}\n{}",
-        shell_quote(&url),
-        shell_quote(&target.url),
-        include_str!("proxy_check.sh")
-    );
-    let output = run_ssh_with_timeout(
-        &host,
-        &["sh", "-s"],
-        Some(&command),
-        Duration::from_secs(55),
-    )?;
-    let seconds = output
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| "代理测试未返回有效延迟".to_string())?;
-    if !seconds.is_finite() || seconds < 0.0 {
-        return Err("代理测试未返回有效延迟".into());
+    if !state
+        .tunnels
+        .lock()
+        .map_err(|_| "隧道锁已损坏")?
+        .get(&id)
+        .is_some_and(|t| t.status == Status::Connected)
+    {
+        return Err("请先开启 SSH 隧道".into());
     }
-    Ok(ProxyTestResult {
-        latency_ms: (seconds * 1000.0).round() as u64,
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = host
+            .proxy_tests
+            .iter()
+            .find(|t| t.id == target_id)
+            .ok_or("测试目标已变化，请重新选择")?;
+        let command = mirrors::proxy_script(&proxy_url(&host), &target.url);
+        let output = run_ssh_with_timeout(
+            &host,
+            &["sh", "-s"],
+            Some(&command),
+            Duration::from_secs(55),
+        )?;
+        let result: serde_json::Value =
+            serde_json::from_str(output.trim()).map_err(|_| "代理测试未返回有效结果")?;
+        if result["ms"].is_u64() || result["error"].is_string() {
+            return Ok(result);
+        }
+        // The curl-only fallback reports seconds as a single number.
+        let seconds = result
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or("代理测试未返回有效延迟")?;
+        Ok(serde_json::json!({"ms": (seconds * 1000.0).round() as u64}))
     })
-}
-
-#[tauri::command]
-async fn test_proxy(id: String, state: State<'_, AppState>) -> Result<String, String> {
-    let host = get_host(&state, &id)?;
-    let target = host
-        .proxy_tests
-        .first()
-        .cloned()
-        .ok_or("没有配置代理测试目标")?;
-    let result = test_proxy_target(id, target, state).await?;
-    Ok(format!("代理访问成功，延迟 {} ms", result.latency_ms))
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1923,7 +1908,6 @@ fn main() {
             stop_tunnel,
             close_stream,
             test_ssh,
-            test_proxy,
             test_proxy_target,
             docker_compose_config,
             docker_config,
